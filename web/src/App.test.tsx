@@ -1,12 +1,21 @@
 import { act, cleanup, render as mountApp, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { MemoryRouter, useLocation } from "react-router"
+import { MemoryRouter, useLocation, useNavigate } from "react-router"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { AppRoutes } from "./routes"
 
 function LocationProbe() {
   const location = useLocation()
   return <div data-testid="location">{`${location.pathname}${location.search}`}</div>
+}
+
+function HistoryBack() {
+  const navigate = useNavigate()
+  return (
+    <button type="button" onClick={() => navigate(-1)}>
+      History back
+    </button>
+  )
 }
 
 function renderAt(initialEntry = "/") {
@@ -613,6 +622,64 @@ test("an older group response does not replace the open loose file", async () =>
   expect(screen.queryByText("backup/two.jpg")).not.toBeInTheDocument()
   expect(screen.getByText("1 files")).toBeInTheDocument()
   expect(screen.getByText("january/c.jpg")).toBeInTheDocument()
+})
+
+test("opening the current group's thumbnail shows the viewer and keeps the copies", async () => {
+  vi.stubGlobal(
+    "fetch",
+    reviewFetch((url) => {
+      if (url.endsWith("/api/folders/1/files")) return json(folderOneFiles)
+      if (url.endsWith("/api/groups/3")) return json(openGroup)
+      return undefined
+    }),
+  )
+
+  const user = userEvent.setup()
+  renderAt()
+  await openJanuary(user)
+  await user.click(await screen.findByRole("option", { name: /a\.jpg/ }))
+  expect(await screen.findByText("2 files")).toBeInTheDocument()
+
+  await user.click(screen.getByRole("button", { name: "Open a.jpg" }))
+
+  expect(screen.getByRole("dialog")).toBeInTheDocument()
+  expect(screen.getByTestId("location").textContent).toBe("/scans/9?folder=1&group=3&file=1")
+  const region = screen.getByRole("region", { name: "Group", hidden: true })
+  const status = within(region).getByRole("heading", { name: "Copies", hidden: true }).parentElement
+  expect(status).toHaveTextContent("2 files")
+  expect(status).not.toHaveTextContent("Loading copies")
+  expect(within(region).getByRole("list", { name: "Copies", hidden: true })).toHaveTextContent("january/one.jpg")
+})
+
+test("navigating back to the folder clears the copies and the loader", async () => {
+  vi.stubGlobal(
+    "fetch",
+    reviewFetch((url) => {
+      if (url.endsWith("/api/folders/1/files")) return json(folderOneFiles)
+      if (url.endsWith("/api/groups/3")) return json(openGroup)
+      return undefined
+    }),
+  )
+
+  const user = userEvent.setup()
+  mountApp(
+    <MemoryRouter initialEntries={["/"]}>
+      <HistoryBack />
+      <LocationProbe />
+      <AppRoutes />
+    </MemoryRouter>,
+  )
+  await openJanuary(user)
+  await user.click(await screen.findByRole("option", { name: /a\.jpg/ }))
+  expect(await screen.findByText("january/one.jpg")).toBeInTheDocument()
+
+  await user.click(screen.getByRole("button", { name: "History back" }))
+
+  expect(screen.getByTestId("location").textContent).toBe("/scans/9?folder=1")
+  expect(screen.queryByText("january/one.jpg")).not.toBeInTheDocument()
+  expect(screen.queryByText("backup/two.jpg")).not.toBeInTheDocument()
+  expect(screen.queryAllByText("Loading copies")).toHaveLength(0)
+  expect(screen.getByText("Pick a group")).toBeInTheDocument()
 })
 
 const progress = {

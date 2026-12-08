@@ -95,8 +95,10 @@ export default function App() {
   const alive = useRef(true)
   const runRef = useRef<number | null>(null)
   const reviewRef = useRef({ scanId, folderId, groupId, path })
+  const detailRef = useRef(detail)
   const stopRequested = useRef(false)
   reviewRef.current = { scanId, folderId, groupId, path }
+  detailRef.current = detail
   const rows = useMemo(() => folderRows(files, sort), [files, sort])
   const selectedRowId = groupId !== null ? `group:${groupId}` : path !== null ? `file:${path}` : null
   const libraryLabel =
@@ -230,6 +232,18 @@ export default function App() {
       cancelled = true
     }
   }, [groupId, scanId])
+
+  useEffect(() => {
+    if (groupId !== null) return
+    if (path !== null) {
+      setCopiesLoading(false)
+      setCopiesError(null)
+      return
+    }
+    setDetail(null)
+    setCopiesLoading(false)
+    setCopiesError(null)
+  }, [groupId, path])
 
   useEffect(() => {
     if (groupId !== null || path === null || folderId === null || copiesLoading) return
@@ -395,9 +409,13 @@ export default function App() {
 
   function selectGroup(id: number, openFileId: number | null = null) {
     setTrashErrors([])
-    setCopiesError(null)
-    setCopiesLoading(true)
-    setDetail(null)
+    const currentGroupId = reviewRef.current.groupId
+    const currentDetail = detailRef.current
+    if (currentGroupId !== id || currentDetail?.groupId !== id) {
+      setCopiesError(null)
+      setCopiesLoading(true)
+      setDetail(null)
+    }
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev)
       next.set("group", String(id))
