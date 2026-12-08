@@ -1,5 +1,6 @@
 use core::{
-    groups_from_exact, with_lookalike_matches, ContentHash, ExactGroup, LookalikePhoto, MemberKind,
+    groups_from_exact, with_lookalike_matches, with_name_matches, ContentHash, ExactGroup,
+    LookalikePhoto, MemberKind, NameCandidate,
 };
 use std::path::{Path, PathBuf};
 
@@ -113,4 +114,112 @@ fn lookalike_attaches_to_existing_exact_group_without_dropping_exact() {
     assert_eq!(similar.kind, MemberKind::Similar);
     assert_eq!(similar.percent, 82);
     assert_eq!(groups[0].reclaimable_bytes, 1400);
+}
+
+#[test]
+fn larger_similar_reclaims_every_smaller_exact_copy() {
+    let exact = groups_from_exact(vec![ExactGroup {
+        hash: ContentHash("same".to_string()),
+        size: 1000,
+        paths: vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")],
+    }]);
+    let photos = vec![LookalikePhoto {
+        path: PathBuf::from("huge.jpg"),
+        size: 5000,
+    }];
+    let score = |c: &Path, r: &Path| {
+        if c.ends_with("huge.jpg") && r.ends_with("a.jpg") {
+            Some((90, 50))
+        } else {
+            None
+        }
+    };
+    let groups = with_lookalike_matches(exact, &photos, score);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].largest_path, PathBuf::from("huge.jpg"));
+    assert_eq!(groups[0].reclaimable_bytes, 2000);
+    assert_eq!(
+        groups[0]
+            .members
+            .iter()
+            .filter(|member| member.kind == MemberKind::Exact)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn name_keeper_still_adds_nothing_when_a_larger_similar_joins() {
+    let named = with_name_matches(
+        vec![],
+        &[
+            NameCandidate {
+                path: PathBuf::from("photo-1.jpg"),
+                size: 100,
+            },
+            NameCandidate {
+                path: PathBuf::from("photo-1(copy).jpg"),
+                size: 80,
+            },
+        ],
+    );
+    assert_eq!(named[0].reclaimable_bytes, 0);
+    let photos = vec![
+        LookalikePhoto {
+            path: PathBuf::from("photo-1.jpg"),
+            size: 100,
+        },
+        LookalikePhoto {
+            path: PathBuf::from("photo-1(copy).jpg"),
+            size: 80,
+        },
+        LookalikePhoto {
+            path: PathBuf::from("huge.jpg"),
+            size: 5000,
+        },
+    ];
+    let score = |c: &Path, _r: &Path| {
+        if c.ends_with("huge.jpg") {
+            Some((90, 50))
+        } else {
+            None
+        }
+    };
+    let groups = with_lookalike_matches(named, &photos, score);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].largest_path, PathBuf::from("huge.jpg"));
+    assert_eq!(groups[0].reclaimable_bytes, 0);
+    assert_eq!(
+        groups[0]
+            .members
+            .iter()
+            .filter(|member| member.kind == MemberKind::Name)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn high_structure_joins_when_color_is_below_the_soft_bar() {
+    let photos = vec![
+        LookalikePhoto {
+            path: PathBuf::from("original.jpg"),
+            size: 1000,
+        },
+        LookalikePhoto {
+            path: PathBuf::from("print.jpg"),
+            size: 800,
+        },
+    ];
+    let score = |_c: &Path, _r: &Path| Some((88, 10));
+    let groups = with_lookalike_matches(vec![], &photos, score);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].largest_path, PathBuf::from("original.jpg"));
+    let similar = groups[0]
+        .members
+        .iter()
+        .find(|member| member.path.ends_with("print.jpg"))
+        .unwrap();
+    assert_eq!(similar.kind, MemberKind::Similar);
+    assert_eq!(similar.percent, 88);
 }

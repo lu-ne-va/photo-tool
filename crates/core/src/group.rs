@@ -428,6 +428,15 @@ fn add_similar_member(group: &mut Group, path: PathBuf, size: u64, percent: u8) 
     set_largest(group);
     if group.largest_path != path {
         group.reclaimable_bytes = group.reclaimable_bytes.saturating_add(size);
+    } else {
+        // This similar is the file we keep. Every other exact or similar copy
+        // can be removed. Name members still add nothing.
+        group.reclaimable_bytes = group
+            .members
+            .iter()
+            .filter(|member| member.path != group.largest_path && member.kind != MemberKind::Name)
+            .map(|member| member.size)
+            .fold(0, |total, size| total.saturating_add(size));
     }
 }
 
