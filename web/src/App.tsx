@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { DeleteDialog } from "./components/DeleteDialog"
 import { FolderTree, type Folder } from "./components/FolderTree"
 import { GroupDetail, type GroupDetailData } from "./components/GroupDetail"
 import { GroupList, type GroupRow } from "./components/GroupList"
+import { ScanList, type ScanListItem } from "./components/ScanList"
 import { ScanProgress } from "./components/ScanProgress"
 
 type WireGroup = {
@@ -22,6 +23,7 @@ type ScanSnapshot = {
   skipped: number
   stopped: boolean
   finished: boolean
+  scanId?: number
   error?: string
 }
 
@@ -35,7 +37,9 @@ export default function App() {
   const [stopping, setStopping] = useState(false)
   const [scanning, setScanning] = useState(false)
   const [showPanes, setShowPanes] = useState(false)
-  const [scopeId, setScopeId] = useState<number | null>(null)
+  const [runId, setRunId] = useState<number | null>(null)
+  const [activeScanId, setActiveScanId] = useState<number | null>(null)
+  const [scans, setScans] = useState<ScanListItem[]>([])
   const [progress, setProgress] = useState<ScanSnapshot | null>(null)
   const [folders, setFolders] = useState<Folder[]>([])
   const [selectedFolderId, setSelectedFolderId] = useState<number | null>(null)
@@ -47,7 +51,8 @@ export default function App() {
   const [error, setError] = useState<string | null>(null)
   const [trashErrors, setTrashErrors] = useState<string[]>([])
   const alive = useRef(true)
-  const scopeRef = useRef<number | null>(null)
+  const runRef = useRef<number | null>(null)
+  const activeScanRef = useRef<number | null>(null)
   const folderSelection = useRef(0)
   const groupSelection = useRef(0)
   const stopRequested = useRef(false)
@@ -59,12 +64,36 @@ export default function App() {
     }
   }, [])
 
+  const refreshScans = useCallback(async () => {
+    const response = await fetch("/api/scans")
+    if (!alive.current || !response.ok) return
+    const body = (await response.json()) as { scans: ScanListItem[] }
+    if (!alive.current) return
+    setScans(body.scans)
+  }, [])
+
   useEffect(() => {
-    if (!scanning || scopeId === null) return
+    void refreshScans()
+  }, [refreshScans])
+
+  useEffect(() => {
+    activeScanRef.current = activeScanId
+  }, [activeScanId])
+
+  async function loadFoldersForScan(scanId: number) {
+    const response = await fetch(`/api/scans/${scanId}/folders`)
+    if (!alive.current) return false
+    if (!response.ok) return false
+    setFolders((await response.json()) as Folder[])
+    return true
+  }
+
+  useEffect(() => {
+    if (!scanning || runId === null) return
     let active = true
-    let loaded = false
+    let opened = false
     const tick = async () => {
-      const response = await fetch(`/api/scans/${scopeId}`)
+      const response = await fetch(`/api/runs/${runId}`)
       if (!active || !response.ok) return
       const snapshot = (await response.json()) as ScanSnapshot
       if (!active) return
@@ -78,17 +107,20 @@ export default function App() {
         return
       }
       setProgress(snapshot)
-      if (!snapshot.finished || loaded) return
-      loaded = true
-      const foldersResponse = await fetch(`/api/scopes/${scopeId}/folders`)
-      if (!active) return
-      if (!foldersResponse.ok) {
-        setError("Could not load folders")
-        setScanning(false)
-        return
+      if (!snapshot.finished) return
+      if (!opened && snapshot.scanId !== undefined) {
+        opened = true
+        setActiveScanId(snapshot.scanId)
+        const ok = await loadFoldersForScan(snapshot.scanId)
+        if (!active) return
+        if (!ok) {
+          setError("Could not load folders")
+          setScanning(false)
+          return
+        }
+        setShowPanes(true)
+        void refreshScans()
       }
-      setFolders((await foldersResponse.json()) as Folder[])
-      setShowPanes(true)
       setScanning(false)
       setStopping(false)
     }
@@ -100,7 +132,7 @@ export default function App() {
       active = false
       clearInterval(timer)
     }
-  }, [scanning, scopeId])
+  }, [scanning, runId, refreshScans])
 
   async function chooseFolder() {
     setPicking(true)
@@ -129,6 +161,7 @@ export default function App() {
     groupSelection.current += 1
     setScanning(true)
     setShowPanes(false)
+    setActiveScanId(null)
     setError(null)
     setTrashErrors([])
     setDetail(null)
@@ -159,12 +192,12 @@ export default function App() {
         setScanning(false)
         return
       }
-      const created = (await response.json()) as { scopeId: number }
+      const created = (await response.json()) as { runId: number }
       if (!alive.current) return
-      scopeRef.current = created.scopeId
-      setScopeId(created.scopeId)
+      runRef.current = created.runId
+      setRunId(created.runId)
       if (stopRequested.current) {
-        await fetch(`/api/scans/${created.scopeId}/stop`, { method: "POST" })
+        await fetch(`/api/runs/${created.runId}/stop`, { method: "POST" })
       }
     } catch {
       if (alive.current) {
@@ -177,8 +210,44 @@ export default function App() {
   async function stopScan() {
     stopRequested.current = true
     setStopping(true)
-    const id = scopeRef.current
-    await fetch(id === null ? "/api/scans/stop" : `/api/scans/${id}/stop`, { method: "POST" })
+    const id = runRef.current
+    await fetch(id === null ? "/api/runs/stop" : `/api/runs/${id}/stop`, { method: "POST" })
+  }
+
+  function returnToScans() {
+    folderSelection.current += 1
+    groupSelection.current += 1
+    setActiveScanId(null)
+    setShowPanes(false)
+    setFolders([])
+    setGroups([])
+    setDetail(null)
+    setSelectedFolderId(null)
+    setSelectedGroupId(null)
+    setPreviewMemberId(null)
+    setTrashErrors([])
+    setProgress(null)
+  }
+
+  async function openSavedScan(scanId: number) {
+    folderSelection.current += 1
+    groupSelection.current += 1
+    setError(null)
+    setTrashErrors([])
+    setDetail(null)
+    setGroups([])
+    setSelectedFolderId(null)
+    setSelectedGroupId(null)
+    setPreviewMemberId(null)
+    setActiveScanId(scanId)
+    const ok = await loadFoldersForScan(scanId)
+    if (!alive.current) return
+    if (!ok) {
+      setError("Could not load folders")
+      setActiveScanId(null)
+      return
+    }
+    setShowPanes(true)
   }
 
   async function selectFolder(id: number) {
@@ -226,17 +295,23 @@ export default function App() {
     }
   }
 
+  async function refreshActiveFolders() {
+    const scanId = activeScanRef.current
+    if (scanId === null) return
+    const foldersResponse = await fetch(`/api/scans/${scanId}/folders`)
+    if (!foldersResponse.ok) return
+    setFolders((await foldersResponse.json()) as Folder[])
+  }
+
   async function markResolved() {
-    if (selectedFolderId === null || scopeRef.current === null) return
+    if (selectedFolderId === null || activeScanRef.current === null) return
     const response = await fetch(`/api/folders/${selectedFolderId}/resolved`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ resolved: true }),
     })
     if (!response.ok) return
-    const foldersResponse = await fetch(`/api/scopes/${scopeRef.current}/folders`)
-    if (!foldersResponse.ok) return
-    setFolders((await foldersResponse.json()) as Folder[])
+    await refreshActiveFolders()
   }
 
   async function renameMember(memberId: number, name: string) {
@@ -314,10 +389,7 @@ export default function App() {
       return
     }
     setGroups(((await groupsResponse.json()) as WireGroup[]).map(toGroupRow))
-    if (scopeRef.current !== null) {
-      const foldersResponse = await fetch(`/api/scopes/${scopeRef.current}/folders`)
-      if (foldersResponse.ok) setFolders((await foldersResponse.json()) as Folder[])
-    }
+    await refreshActiveFolders()
   }
 
   const checked = detail?.members.filter((member) => member.checked) ?? []
@@ -326,29 +398,41 @@ export default function App() {
   return (
     <main className="flex min-h-screen flex-col gap-4 p-4 min-[1200px]:h-screen min-[1200px]:overflow-hidden">
       <div className="flex flex-wrap items-center gap-3">
-        <button
-          type="button"
-          className="rounded-md border px-3 py-1 text-sm"
-          disabled={scanning || picking}
-          onClick={() => {
-            void chooseFolder()
-          }}
-        >
-          {picking ? "Choosing…" : "Choose folder"}
-        </button>
-        <p className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
-          {root || "No folder selected"}
-        </p>
-        <button
-          type="button"
-          className="rounded-md border px-3 py-1 text-sm"
-          disabled={scanning || picking || root.trim() === ""}
-          onClick={() => {
-            void beginScan(root)
-          }}
-        >
-          Scan
-        </button>
+        {showPanes ? (
+          <button
+            type="button"
+            className="rounded-md border px-3 py-1 text-sm"
+            onClick={() => returnToScans()}
+          >
+            Scans
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="rounded-md border px-3 py-1 text-sm"
+              disabled={scanning || picking}
+              onClick={() => {
+                void chooseFolder()
+              }}
+            >
+              {picking ? "Choosing…" : "Choose folder"}
+            </button>
+            <p className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
+              {root || "No folder selected"}
+            </p>
+            <button
+              type="button"
+              className="rounded-md border px-3 py-1 text-sm"
+              disabled={scanning || picking || root.trim() === ""}
+              onClick={() => {
+                void beginScan(root)
+              }}
+            >
+              Scan
+            </button>
+          </>
+        )}
       </div>
       {error && <p role="alert">{error}</p>}
       {(scanning || progress) && (
@@ -363,6 +447,17 @@ export default function App() {
             void stopScan()
           }}
         />
+      )}
+      {!showPanes && (
+        <section aria-label="Saved scans" className="flex flex-col gap-2">
+          <h2 className="text-sm font-medium">Saved scans</h2>
+          <ScanList
+            scans={scans}
+            onSelect={(id) => {
+              void openSavedScan(id)
+            }}
+          />
+        </section>
       )}
       {showPanes && (
         <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-[16rem_20rem_minmax(0,1fr)] min-[1200px]:overflow-hidden">

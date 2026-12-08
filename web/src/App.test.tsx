@@ -14,6 +14,76 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+function emptyScansList() {
+  return json({ scans: [] })
+}
+
+test("reload shows saved scans and does not open panes", async () => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith("/api/scans") && init?.method !== "POST") {
+      return json({
+        scans: [{ id: 3, folderName: "Archive", finishedAtMs: 1_700_000_000_000, root: "/archive" }],
+      })
+    }
+    if (url.endsWith("/api/scans") && init?.method === "POST") return json({ runId: 7 })
+    return new Response("missing", { status: 404 })
+  })
+  vi.stubGlobal("fetch", fetchMock)
+
+  mountApp(<App />)
+  expect(await screen.findByRole("button", { name: /Archive/ })).toBeInTheDocument()
+  expect(screen.queryByRole("region", { name: "Folders" })).not.toBeInTheDocument()
+  expect(fetchMock.mock.calls.some((call) => String(call[0]).endsWith("/api/scans") && call[1]?.method === "POST")).toBe(
+    false,
+  )
+})
+
+test("clicking a saved scan loads folders like a finished run", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith("/api/scans") && init?.method !== "POST") {
+        return json({
+          scans: [{ id: 9, folderName: "Saved", finishedAtMs: 0, root: "/saved" }],
+        })
+      }
+      if (url.endsWith("/api/scans/9/folders")) return json(folders)
+      return new Response("missing", { status: 404 })
+    }),
+  )
+
+  const user = userEvent.setup()
+  mountApp(<App />)
+  await user.click(await screen.findByRole("button", { name: /Saved/ }))
+  expect(await screen.findByRole("button", { name: /january/ })).toBeInTheDocument()
+})
+
+test("Scans control returns to landing without auto-reopening", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith("/api/scans") && init?.method !== "POST") {
+        return json({
+          scans: [{ id: 9, folderName: "Saved", finishedAtMs: 0, root: "/saved" }],
+        })
+      }
+      if (url.endsWith("/api/scans/9/folders")) return json(folders)
+      return new Response("missing", { status: 404 })
+    }),
+  )
+
+  const user = userEvent.setup()
+  mountApp(<App />)
+  await user.click(await screen.findByRole("button", { name: /Saved/ }))
+  expect(await screen.findByRole("button", { name: /january/ })).toBeInTheDocument()
+  await user.click(screen.getByRole("button", { name: "Scans" }))
+  expect(screen.queryByRole("region", { name: "Folders" })).not.toBeInTheDocument()
+  expect(screen.getByRole("button", { name: /Saved/ })).toBeInTheDocument()
+})
+
 test("a stale groups response does not replace the groups for the later folder", async () => {
   let releaseJanuary: (response: Response) => void = () => {}
   const januaryGroups = new Promise<Response>((resolve) => {
@@ -23,10 +93,11 @@ test("a stale groups response does not replace the groups for the later folder",
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
+      if (url.endsWith("/api/scans") && init?.method !== "POST") return emptyScansList()
       if (url.endsWith("/api/pick-folder") && init?.method === "POST") return json({ path: "/photos" })
-      if (url.endsWith("/api/scans") && init?.method === "POST") return json({ scopeId: 7 })
-      if (url.endsWith("/api/scans/7")) return json(progress)
-      if (url.endsWith("/api/scopes/7/folders")) return json(folders)
+      if (url.endsWith("/api/scans") && init?.method === "POST") return json({ runId: 7 })
+      if (url.endsWith("/api/runs/7")) return json(finishedProgress)
+      if (url.endsWith("/api/scans/7/folders")) return json(folders)
       if (url.endsWith("/api/folders/1/groups")) return januaryGroups
       if (url.endsWith("/api/folders/2/groups")) {
         return json([group(20, "backup.jpg")])
@@ -55,10 +126,11 @@ test("a failed groups response clears the previous folder's groups", async () =>
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
+      if (url.endsWith("/api/scans") && init?.method !== "POST") return emptyScansList()
       if (url.endsWith("/api/pick-folder") && init?.method === "POST") return json({ path: "/photos" })
-      if (url.endsWith("/api/scans") && init?.method === "POST") return json({ scopeId: 7 })
-      if (url.endsWith("/api/scans/7")) return json(progress)
-      if (url.endsWith("/api/scopes/7/folders")) return json(folders)
+      if (url.endsWith("/api/scans") && init?.method === "POST") return json({ runId: 7 })
+      if (url.endsWith("/api/runs/7")) return json(finishedProgress)
+      if (url.endsWith("/api/scans/7/folders")) return json(folders)
       if (url.endsWith("/api/folders/1/groups")) return json([group(10, "old.jpg")])
       if (url.endsWith("/api/folders/2/groups")) return new Response("no", { status: 500 })
       return new Response("missing", { status: 404 })
@@ -82,6 +154,7 @@ test("Scan is enabled again when the scan request throws", async () => {
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
+      if (url.endsWith("/api/scans") && init?.method !== "POST") return emptyScansList()
       if (url.endsWith("/api/pick-folder") && init?.method === "POST") return json({ path: "/photos" })
       if (url.endsWith("/api/scans") && init?.method === "POST") throw new Error("offline")
       return new Response("missing", { status: 404 })
@@ -99,8 +172,8 @@ test("Scan is enabled again when the scan request throws", async () => {
 test("a reload does not choose a stored folder or start a scan", async () => {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
-    if (url.endsWith("/api/settings")) return json({ lastRoot: "/photos" })
-    if (url.endsWith("/api/scans") && init?.method === "POST") return json({ scopeId: 7 })
+    if (url.endsWith("/api/scans") && init?.method !== "POST") return emptyScansList()
+    if (url.endsWith("/api/scans") && init?.method === "POST") return json({ runId: 7 })
     return new Response("missing", { status: 404 })
   })
   vi.stubGlobal("fetch", fetchMock)
@@ -108,7 +181,9 @@ test("a reload does not choose a stored folder or start a scan", async () => {
   mountApp(<App />)
   expect(await screen.findByText("No folder selected")).toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Scan" })).toBeDisabled()
-  expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("/api/scans"))).toBe(false)
+  expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("/api/scans") && call[1]?.method === "POST")).toBe(
+    false,
+  )
 })
 
 const progress = {
@@ -119,6 +194,8 @@ const progress = {
   stopped: false,
   finished: true,
 }
+
+const finishedProgress = { ...progress, scanId: 7 }
 
 function group(groupId: number, fileName: string) {
   return { groupId, fileName, filesFromFolder: 1, copyCount: 2, thumbMemberId: groupId }
@@ -179,10 +256,11 @@ const fetchMock = Object.assign(
       }
       return json({ trashed: [], errors: [] })
     }
+    if (url.endsWith("/api/scans") && init?.method !== "POST") return emptyScansList()
     if (url.endsWith("/api/pick-folder") && init?.method === "POST") return json({ path: "/photos" })
-    if (url.endsWith("/api/scans") && init?.method === "POST") return json({ scopeId: 7 })
-    if (url.endsWith("/api/scans/7")) return json(progress)
-    if (url.endsWith("/api/scopes/7/folders")) {
+    if (url.endsWith("/api/scans") && init?.method === "POST") return json({ runId: 7 })
+    if (url.endsWith("/api/runs/7")) return json(finishedProgress)
+    if (url.endsWith("/api/scans/7/folders")) {
       return json([{ id: 1, parentId: null, name: "january", directDuplicateFiles: 1, tag: null }])
     }
     if (url.endsWith("/api/folders/1/groups")) {
