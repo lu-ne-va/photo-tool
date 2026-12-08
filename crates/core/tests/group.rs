@@ -139,6 +139,73 @@ fn chained_merge_drops_photo_under_70_against_emitted_largest() {
 }
 
 #[test]
+fn exact_pair_merged_toward_a_larger_reference_stays_a_group_when_it_misses_the_cutoff() {
+    // S scores 95 against M and 40 against R, so the small exact pair is merged
+    // toward R. R is the emitted largest. S must not vanish when it misses 70.
+    let exact = vec![
+        ExactGroup {
+            hash: ContentHash("R".to_string()),
+            size: 3000,
+            paths: vec![PathBuf::from("a/R.jpg"), PathBuf::from("b/R-copy.jpg")],
+        },
+        ExactGroup {
+            hash: ContentHash("M".to_string()),
+            size: 2000,
+            paths: vec![PathBuf::from("a/M.jpg"), PathBuf::from("b/M-copy.jpg")],
+        },
+        ExactGroup {
+            hash: ContentHash("S".to_string()),
+            size: 200,
+            paths: vec![PathBuf::from("a/S-a.jpg"), PathBuf::from("b/S-b.jpg")],
+        },
+    ];
+    let photos = vec![
+        photo("a/R.jpg", 3000, "R"),
+        photo("a/M.jpg", 2000, "M"),
+        photo("a/S-a.jpg", 200, "S"),
+    ];
+    let groups = assemble_groups(exact, &photos, |candidate, reference| {
+        let candidate = candidate.file_name().and_then(|name| name.to_str());
+        let reference = reference.file_name().and_then(|name| name.to_str());
+        match (candidate, reference) {
+            (Some("M.jpg"), Some("R.jpg")) => Some(90),
+            (Some("S-a.jpg"), Some("M.jpg")) => Some(95),
+            (Some("S-a.jpg"), Some("R.jpg")) => Some(40),
+            _ => Some(40),
+        }
+    });
+    let large = groups
+        .iter()
+        .find(|group| group.largest_path.ends_with("R.jpg"))
+        .expect("R group");
+    assert!(large
+        .members
+        .iter()
+        .any(|member| member.path.ends_with("M.jpg")));
+    assert!(!large
+        .members
+        .iter()
+        .any(|member| member.path.ends_with("S-a.jpg")));
+    let small = groups
+        .iter()
+        .find(|group| {
+            group
+                .members
+                .iter()
+                .any(|member| member.path.ends_with("S-a.jpg"))
+        })
+        .expect("small exact pair must remain a group");
+    assert!(small
+        .members
+        .iter()
+        .any(|member| member.path.ends_with("S-b.jpg")));
+    assert!(small
+        .members
+        .iter()
+        .all(|member| { member.percent == 100 && member.kind == MemberKind::Exact }));
+}
+
+#[test]
 fn groups_sort_by_reclaimable_bytes_descending() {
     // group A reclaimable 10, group B reclaimable 50
     let exact = vec![

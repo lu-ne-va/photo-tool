@@ -32,6 +32,7 @@ pub struct ScoredPhoto {
     pub hash: ContentHash,
 }
 
+#[derive(Clone)]
 struct Item {
     path: PathBuf,
     size: u64,
@@ -99,6 +100,24 @@ pub fn assemble_groups(
         });
     }
 
+    // A photo with no byte-identical partner still seeds a group when it scores
+    // at or above the cutoff against another photo. The larger file is the reference.
+    for photo in photos {
+        if path_cluster.contains_key(&photo.path) {
+            continue;
+        }
+        let index = clusters.len();
+        path_cluster.insert(photo.path.clone(), index);
+        hash_cluster.entry(photo.hash.0.clone()).or_insert(index);
+        clusters.push(Cluster {
+            files: vec![Item {
+                path: photo.path.clone(),
+                size: photo.size,
+                hash: photo.hash.clone(),
+            }],
+        });
+    }
+
     let mut cluster_choice: Vec<Option<Choice>> = vec![None; clusters.len()];
     let mut loose: Vec<(Item, usize)> = Vec::new();
 
@@ -151,9 +170,7 @@ pub fn assemble_groups(
         if files.len() < 2 {
             continue;
         }
-        if let Some(group) = finish_group(&files, &score) {
-            groups.push(group);
-        }
+        groups.extend(finish_group(&files, &score));
     }
     groups.sort_by(|a, b| {
         b.reclaimable_bytes
@@ -219,7 +236,7 @@ fn reference_index(files: &[Item]) -> usize {
     best
 }
 
-fn finish_group(files: &[Item], score: &impl Fn(&Path, &Path) -> Option<u8>) -> Option<Group> {
+fn finish_group(files: &[Item], score: &impl Fn(&Path, &Path) -> Option<u8>) -> Vec<Group> {
     let reference = &files[reference_index(files)];
     let reference_path = reference.path.clone();
     let reference_size = reference.size;
@@ -233,11 +250,16 @@ fn finish_group(files: &[Item], score: &impl Fn(&Path, &Path) -> Option<u8>) -> 
     }
 
     let mut members = Vec::with_capacity(files.len());
+    let mut kept_apart = Vec::new();
     for hash in &hashes {
         let exact = hash == &reference_hash;
         let cluster: Vec<&Item> = files.iter().filter(|file| &file.hash == hash).collect();
         // A None score does not qualify a file. One file at or above the cutoff keeps its exact-hash cluster.
+        // A hash cluster of two or more that misses the cutoff against the emitted largest stays its own group.
         if !exact && !cluster_meets_cutoff(&cluster, &reference_path, score) {
+            if cluster.len() >= 2 {
+                kept_apart.push(cluster.into_iter().cloned().collect::<Vec<_>>());
+            }
             continue;
         }
         for file in cluster {
@@ -255,15 +277,44 @@ fn finish_group(files: &[Item], score: &impl Fn(&Path, &Path) -> Option<u8>) -> 
             });
         }
     }
-    if members.len() < 2 {
+    let mut groups = Vec::new();
+    if members.len() >= 2 {
+        members.sort_by(|a, b| b.percent.cmp(&a.percent).then_with(|| a.path.cmp(&b.path)));
+        let total: u64 = members.iter().map(|member| member.size).sum();
+        groups.push(Group {
+            largest_path: reference_path,
+            members,
+            reclaimable_bytes: total - reference_size,
+        });
+    }
+    for files in kept_apart {
+        if let Some(group) = exact_cluster_group(&files) {
+            groups.push(group);
+        }
+    }
+    groups
+}
+
+fn exact_cluster_group(files: &[Item]) -> Option<Group> {
+    if files.len() < 2 {
         return None;
     }
+    let reference = &files[reference_index(files)];
+    let mut members: Vec<Member> = files
+        .iter()
+        .map(|file| Member {
+            path: file.path.clone(),
+            size: file.size,
+            percent: 100,
+            kind: MemberKind::Exact,
+        })
+        .collect();
     members.sort_by(|a, b| b.percent.cmp(&a.percent).then_with(|| a.path.cmp(&b.path)));
     let total: u64 = members.iter().map(|member| member.size).sum();
     Some(Group {
-        largest_path: reference_path,
+        largest_path: reference.path.clone(),
         members,
-        reclaimable_bytes: total - reference_size,
+        reclaimable_bytes: total - reference.size,
     })
 }
 

@@ -16,7 +16,16 @@ pub enum WalkError {
     Io { path: PathBuf, message: String },
 }
 
+pub struct ListedFiles {
+    pub files: Vec<FileEntry>,
+    pub skipped: u64,
+}
+
 pub fn list_files(root: &Path) -> Result<Vec<FileEntry>, WalkError> {
+    Ok(list_files_with_skips(root)?.files)
+}
+
+pub(crate) fn list_files_with_skips(root: &Path) -> Result<ListedFiles, WalkError> {
     let meta = match fs::symlink_metadata(root) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -30,9 +39,10 @@ pub fn list_files(root: &Path) -> Result<Vec<FileEntry>, WalkError> {
 
     let root = absolute_root(root)?;
     let mut files = Vec::new();
-    walk_dir(&root, &mut files)?;
+    let mut skipped = 0;
+    walk_dir(&root, &mut files, &mut skipped);
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(files)
+    Ok(ListedFiles { files, skipped })
 }
 
 fn absolute_root(root: &Path) -> Result<PathBuf, WalkError> {
@@ -43,29 +53,55 @@ fn absolute_root(root: &Path) -> Result<PathBuf, WalkError> {
     Ok(cwd.join(root))
 }
 
-fn walk_dir(dir: &Path, files: &mut Vec<FileEntry>) -> Result<(), WalkError> {
-    let entries = fs::read_dir(dir).map_err(|err| io_error(dir, err))?;
+fn walk_dir(dir: &Path, files: &mut Vec<FileEntry>, skipped: &mut u64) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => {
+            *skipped += 1;
+            return;
+        }
+    };
     for entry in entries {
-        let entry = entry.map_err(|err| io_error(dir, err))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                *skipped += 1;
+                continue;
+            }
+        };
         let path = entry.path();
-        let file_type = entry.file_type().map_err(|err| io_error(&path, err))?;
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(_) => {
+                *skipped += 1;
+                continue;
+            }
+        };
         if file_type.is_symlink() {
             continue;
         }
         if file_type.is_dir() {
-            walk_dir(&path, files)?;
+            walk_dir(&path, files, skipped);
             continue;
         }
         if !file_type.is_file() || is_apple_clutter(&path) {
             continue;
         }
-        let meta = fs::symlink_metadata(&path).map_err(|err| io_error(&path, err))?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                *skipped += 1;
+                continue;
+            }
+        };
         if !meta.file_type().is_file() {
             continue;
         }
-        files.push(entry_from_metadata(&path, &meta)?);
+        match entry_from_metadata(&path, &meta) {
+            Ok(file) => files.push(file),
+            Err(_) => *skipped += 1,
+        }
     }
-    Ok(())
 }
 
 fn entry_from_metadata(path: &Path, meta: &fs::Metadata) -> Result<FileEntry, WalkError> {

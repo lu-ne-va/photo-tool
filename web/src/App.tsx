@@ -21,6 +21,7 @@ type ScanSnapshot = {
   photosCompared: number
   skipped: number
   stopped: boolean
+  error?: string
 }
 
 type TrashError = { memberId: number; message: string }
@@ -72,7 +73,17 @@ export default function App() {
     const tick = async () => {
       const response = await fetch(`/api/scans/${scopeId}`)
       if (!active || !response.ok) return
-      setProgress((await response.json()) as ScanSnapshot)
+      const snapshot = (await response.json()) as ScanSnapshot
+      if (!active) return
+      if (snapshot.error) {
+        setError(snapshot.error)
+        setShowPanes(false)
+        setFolders([])
+        setGroups([])
+        setDetail(null)
+        return
+      }
+      setProgress(snapshot)
     }
     void tick()
     const timer = setInterval(() => {
@@ -122,7 +133,17 @@ export default function App() {
       const progressResponse = await fetch(`/api/scans/${created.scopeId}`)
       if (!alive.current) return
       if (progressResponse.ok) {
-        setProgress((await progressResponse.json()) as ScanSnapshot)
+        const snapshot = (await progressResponse.json()) as ScanSnapshot
+        if (!alive.current) return
+        if (snapshot.error) {
+          setError(snapshot.error)
+          setShowPanes(false)
+          setFolders([])
+          setGroups([])
+          setDetail(null)
+          return
+        }
+        setProgress(snapshot)
       }
       setFolders(nextFolders)
       setShowPanes(true)

@@ -82,6 +82,10 @@ pub(crate) fn content_hash(path: &Path) -> Result<ContentHash, HashError> {
     hash_file(path).map(|hash| ContentHash(hash.to_hex().to_string()))
 }
 
+pub(crate) fn prefix_hash(path: &Path) -> Result<ContentHash, HashError> {
+    hash_prefix(path).map(|hash| ContentHash(hash.to_hex().to_string()))
+}
+
 fn hash_file(path: &Path) -> Result<blake3::Hash, HashError> {
     let file = File::open(path).map_err(|err| io_error(path, err))?;
     hash_reader(path, file)

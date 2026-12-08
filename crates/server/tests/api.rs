@@ -190,6 +190,18 @@ fn server_binds_loopback_and_trashes_only_checked_members() {
     let addr = server.addr;
     assert_eq!(addr.ip().to_string(), "127.0.0.1");
 
+    let (root_status, root_bytes) = exchange(addr, "GET", "/", None);
+    let root_body = String::from_utf8_lossy(&root_bytes);
+    let root_lower = root_body.to_ascii_lowercase();
+    assert!(
+        !root_body.trim().is_empty(),
+        "GET / returned an empty body (status {root_status})"
+    );
+    assert!(
+        root_lower.contains("<html") || root_lower.contains("dist"),
+        "GET / -> {root_status} {root_body}"
+    );
+
     let started = {
         let (status, bytes) = exchange(
             addr,
@@ -305,4 +317,68 @@ fn server_binds_loopback_and_trashes_only_checked_members() {
         Some("{}"),
     );
     assert!((200..300).contains(&stop_status));
+}
+
+#[test]
+fn failed_rescan_returns_an_error_instead_of_the_previous_review() {
+    let server = TestServer::start();
+    let addr = server.addr;
+    let started = {
+        let (status, bytes) = exchange(
+            addr,
+            "POST",
+            "/api/scans",
+            Some(&json!({ "root": server.root.to_str().unwrap() }).to_string()),
+        );
+        assert!(
+            (200..300).contains(&status),
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let scope_id = started["scopeId"].as_i64().unwrap();
+    let _ = wait_for_copies(addr, scope_id);
+
+    fs::remove_dir_all(&server.root).unwrap();
+    fs::write(&server.root, b"not-a-directory").unwrap();
+    let again = {
+        let (status, bytes) = exchange(
+            addr,
+            "POST",
+            "/api/scans",
+            Some(&json!({ "root": server.root.to_str().unwrap() }).to_string()),
+        );
+        assert!(
+            (200..300).contains(&status),
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let failed_scope = again["scopeId"].as_i64().unwrap();
+    assert_eq!(failed_scope, scope_id);
+
+    let start = Instant::now();
+    let mut last = Value::Null;
+    loop {
+        if start.elapsed() > Duration::from_secs(15) {
+            panic!("scan did not report an error: {last}");
+        }
+        let (status, bytes) = exchange(addr, "GET", &format!("/api/scans/{failed_scope}"), None);
+        assert!(
+            (200..300).contains(&status),
+            "GET scan -> {status} {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        last = serde_json::from_slice(&bytes).unwrap();
+        if last
+            .get("error")
+            .and_then(|value| value.as_str())
+            .is_some_and(|message| !message.is_empty())
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
 }

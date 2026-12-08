@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::assemble_groups;
 use crate::group::ScoredPhoto;
-use crate::hash::{content_hash, ContentHash, ExactGroup, HashError};
+use crate::hash::{content_hash, prefix_hash, ContentHash, ExactGroup, HashError};
 use crate::similar::{decoded_image, similarity_percent};
 use crate::store::{Store, StoreError};
-use crate::walk::{list_files, FileEntry, WalkError};
+use crate::walk::{list_files_with_skips, FileEntry, WalkError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Progress {
@@ -41,33 +41,13 @@ pub fn run_scan(
         path: root.to_path_buf(),
         message: err.to_string(),
     })?;
-    let files = list_files(&root)?;
-    let mut progress = Progress::default();
-    let mut hashed = Vec::new();
-    let mut stopped = false;
-
-    for file in files {
-        if stop.load(Ordering::SeqCst) {
-            stopped = true;
-            break;
-        }
-        progress.files_seen += 1;
-        if let Some(hash) = store.cached_hash(&file.path, file.size, file.modified_ms) {
-            hashed.push((file, hash));
-        } else {
-            match content_hash(&file.path) {
-                Ok(hash) => {
-                    store.save_hash(&file.path, file.size, file.modified_ms, &hash)?;
-                    progress.files_hashed += 1;
-                    hashed.push((file, hash));
-                }
-                Err(HashError::Io { .. }) => {
-                    progress.skipped += 1;
-                }
-            }
-        }
-        on_progress(progress);
-    }
+    let listed = list_files_with_skips(&root)?;
+    let mut progress = Progress {
+        skipped: listed.skipped,
+        ..Progress::default()
+    };
+    on_progress(progress);
+    let (hashed, mut stopped) = hash_files(store, listed.files, stop, &mut progress, &on_progress)?;
     if stop.load(Ordering::SeqCst) {
         stopped = true;
     }
@@ -93,6 +73,94 @@ pub fn run_scan(
     let (scope_id, members) = store.write_scan(&root, &groups, progress, stopped)?;
     write_thumbnails(store, scope_id, &members)?;
     Ok(ScanOutcome { scope_id, stopped })
+}
+
+/// Size, then a 4096-byte prefix. A full BLAKE3 runs only when that prefix matches
+/// another file of the same size, and only that full hash is cached. `files_hashed`
+/// counts those full runs. A later scan of an unchanged file is a cache hit.
+fn hash_files(
+    store: &Store,
+    files: Vec<FileEntry>,
+    stop: &AtomicBool,
+    progress: &mut Progress,
+    on_progress: &impl Fn(Progress),
+) -> Result<(Vec<(FileEntry, ContentHash)>, bool), ScanError> {
+    let mut stopped = false;
+    let mut hashed = Vec::new();
+    let mut cached_by_size: HashMap<u64, Vec<FileEntry>> = HashMap::new();
+    let mut pending: HashMap<(u64, String), Vec<FileEntry>> = HashMap::new();
+
+    for file in files {
+        if stop.load(Ordering::SeqCst) {
+            stopped = true;
+            break;
+        }
+        progress.files_seen += 1;
+        if let Some(hash) = store.cached_hash(&file.path, file.size, file.modified_ms) {
+            cached_by_size
+                .entry(file.size)
+                .or_default()
+                .push(file.clone());
+            hashed.push((file, hash));
+        } else {
+            match prefix_hash(&file.path) {
+                Ok(prefix) => {
+                    pending.entry((file.size, prefix.0)).or_default().push(file);
+                }
+                Err(HashError::Io { .. }) => progress.skipped += 1,
+            }
+        }
+        on_progress(*progress);
+    }
+
+    let mut halt = false;
+    for ((size, prefix), group) in pending {
+        if halt || stop.load(Ordering::SeqCst) {
+            stopped = true;
+            break;
+        }
+        let confirm = group.len() >= 2 || prefix_matches_cached(&cached_by_size, size, &prefix);
+        if !confirm {
+            let hash = ContentHash(prefix);
+            for file in group {
+                hashed.push((file, hash.clone()));
+            }
+            continue;
+        }
+        for file in group {
+            if stop.load(Ordering::SeqCst) {
+                stopped = true;
+                halt = true;
+                break;
+            }
+            match content_hash(&file.path) {
+                Ok(hash) => {
+                    store.save_hash(&file.path, file.size, file.modified_ms, &hash)?;
+                    progress.files_hashed += 1;
+                    hashed.push((file, hash));
+                }
+                Err(HashError::Io { .. }) => progress.skipped += 1,
+            }
+            on_progress(*progress);
+        }
+    }
+    if stop.load(Ordering::SeqCst) {
+        stopped = true;
+    }
+    Ok((hashed, stopped))
+}
+
+fn prefix_matches_cached(
+    cached_by_size: &HashMap<u64, Vec<FileEntry>>,
+    size: u64,
+    prefix: &str,
+) -> bool {
+    let Some(cached) = cached_by_size.get(&size) else {
+        return false;
+    };
+    cached
+        .iter()
+        .any(|file| matches!(prefix_hash(&file.path), Ok(hash) if hash.0 == prefix))
 }
 
 /// Opens each file and drops the handle without reading bytes. Cache hits keep the
@@ -159,8 +227,60 @@ fn is_photo(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "tif" | "tiff" | "heic" | "heif" | "bmp" | "dng"
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "webp"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "heif"
+            | "bmp"
+            | "dng"
+            | "cr2"
+            | "cr3"
+            | "nef"
+            | "nrw"
+            | "arw"
+            | "srf"
+            | "sr2"
+            | "raf"
+            | "orf"
+            | "rw2"
+            | "raw"
+            | "pef"
+            | "srw"
+            | "x3f"
+            | "erf"
+            | "mrw"
+            | "dcr"
+            | "kdc"
+            | "3fr"
+            | "fff"
+            | "iiq"
+            | "rwl"
+            | "mos"
+            | "mef"
+            | "cap"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_photo;
+    use std::path::Path;
+
+    #[test]
+    fn raw_extension_is_eligible_to_be_scored() {
+        assert!(is_photo(Path::new("IMG_0001.CR2")));
+        assert!(is_photo(Path::new("photo.nef")));
+        assert!(is_photo(Path::new("photo.arw")));
+        assert!(is_photo(Path::new("photo.raf")));
+        assert!(is_photo(Path::new("photo.orf")));
+        assert!(is_photo(Path::new("photo.rw2")));
+        assert!(!is_photo(Path::new("notes.txt")));
+    }
 }
 
 fn write_thumbnails(

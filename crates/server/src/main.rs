@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, State};
+use axum::http::Uri;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -16,7 +17,7 @@ use axum::{Json, Router};
 use photo_core::{
     app_support_dir, folder_tree, group_detail, groups_for_folder, move_to_trash, open_store,
     run_scan, FolderNode, FolderTag, MemberKind, MemberView, Progress, ScanError, Store,
-    StoreError,
+    StoreError, WalkError,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
@@ -36,6 +37,7 @@ struct ScanRun {
     progress: Mutex<Progress>,
     finished: AtomicBool,
     stopped: AtomicBool,
+    error: Mutex<Option<String>>,
 }
 
 struct ApiError {
@@ -205,6 +207,7 @@ fn router(app: App) -> Router {
         .route("/api/members/:member_id/checked", post(post_checked))
         .route("/api/members/:member_id/thumb", get(thumb))
         .route("/api/members/:member_id/preview", get(preview))
+        .fallback(frontend)
         .with_state(app)
 }
 
@@ -241,6 +244,7 @@ async fn create_scan(
         progress: Mutex::new(Progress::default()),
         finished: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
+        error: Mutex::new(None),
     });
     app.scans
         .lock()
@@ -267,7 +271,11 @@ fn run_scan_thread(store: Arc<Mutex<Store>>, root: PathBuf, run: Arc<ScanRun>) {
     };
     match outcome {
         Ok(outcome) => run.stopped.store(outcome.stopped, Ordering::SeqCst),
-        Err(err) => eprintln!("scan failed: {}", scan_error_message(&err)),
+        Err(err) => {
+            let message = scan_error_message(&err);
+            eprintln!("scan failed: {message}");
+            *run.error.lock().expect("scan error") = Some(message);
+        }
     }
     run.finished.store(true, Ordering::SeqCst);
 }
@@ -277,6 +285,10 @@ async fn scan_progress(
     AxumPath(scope_id): AxumPath<i64>,
 ) -> Result<Json<Value>, ApiError> {
     if let Some(run) = app.scans.lock().expect("scan lock").get(&scope_id).cloned() {
+        if let Some(message) = run.error.lock().expect("scan error").clone() {
+            let progress = *run.progress.lock().expect("progress lock");
+            return Ok(Json(progress_with_error(progress, message)));
+        }
         if !run.finished.load(Ordering::SeqCst) {
             let progress = *run.progress.lock().expect("progress lock");
             return Ok(Json(progress_json(progress, false)));
@@ -657,6 +669,25 @@ fn progress_json(progress: Progress, stopped: bool) -> Value {
     })
 }
 
+fn progress_with_error(progress: Progress, message: String) -> Value {
+    let mut body = progress_json(progress, false);
+    body["error"] = json!(message);
+    body
+}
+
+fn scan_error_message(err: &ScanError) -> String {
+    match err {
+        ScanError::Walk(WalkError::NotADirectory(path)) => {
+            format!("{} is not a directory", path.display())
+        }
+        ScanError::Walk(WalkError::Io { path, message }) => {
+            format!("{}: {message}", path.display())
+        }
+        ScanError::Store(err) => store_error_message(err),
+        ScanError::Io { path, message } => format!("{}: {message}", path.display()),
+    }
+}
+
 fn folder_json(node: FolderNode) -> Value {
     json!({
         "id": node.id,
@@ -712,11 +743,105 @@ fn store_error_message(err: &StoreError) -> String {
     }
 }
 
-fn scan_error_message(err: &ScanError) -> String {
-    match err {
-        ScanError::Walk(err) => format!("{err:?}"),
-        ScanError::Store(err) => store_error_message(err),
-        ScanError::Io { path, message } => format!("{}: {message}", path.display()),
+struct Asset {
+    status: StatusCode,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+
+fn web_dist_dir() -> PathBuf {
+    let compiled = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/dist");
+    if compiled.join("index.html").is_file() {
+        return compiled;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for rel in ["web/dist", "../web/dist", "../../web/dist"] {
+            let candidate = cwd.join(rel);
+            if candidate.join("index.html").is_file() {
+                return candidate;
+            }
+        }
+    }
+    compiled
+}
+
+async fn frontend(uri: Uri) -> Response {
+    let asset = asset_for(&web_dist_dir(), uri.path());
+    (
+        asset.status,
+        [(header::CONTENT_TYPE, asset.content_type)],
+        asset.body,
+    )
+        .into_response()
+}
+
+fn asset_for(dist: &Path, request_path: &str) -> Asset {
+    if !dist.is_dir() {
+        return Asset {
+            status: StatusCode::NOT_FOUND,
+            content_type: "text/plain; charset=utf-8",
+            body: b"web/dist is missing. Build the web app so this page can be served.".to_vec(),
+        };
+    }
+    let rel = request_path.trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    if rel
+        .split(['/', '\\'])
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return plain(StatusCode::NOT_FOUND, "not found");
+    }
+    let path = dist.join(rel);
+    let Ok(dist_root) = dist.canonicalize() else {
+        return plain(
+            StatusCode::NOT_FOUND,
+            "web/dist is missing. Build the web app so this page can be served.",
+        );
+    };
+    let Ok(full) = path.canonicalize() else {
+        return plain(StatusCode::NOT_FOUND, "not found");
+    };
+    if !full.starts_with(&dist_root) {
+        return plain(StatusCode::NOT_FOUND, "not found");
+    }
+    match fs::read(&full) {
+        Ok(body) => Asset {
+            status: StatusCode::OK,
+            content_type: content_type_for_asset(&full),
+            body,
+        },
+        Err(err) => plain(StatusCode::NOT_FOUND, &format!("{}: {err}", full.display())),
+    }
+}
+
+fn plain(status: StatusCode, message: &str) -> Asset {
+    Asset {
+        status,
+        content_type: "text/plain; charset=utf-8",
+        body: message.as_bytes().to_vec(),
+    }
+}
+
+fn content_type_for_asset(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("json") => "application/json",
+        Some("wasm") => "application/wasm",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
     }
 }
 
@@ -734,7 +859,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{browser_enabled, DEFAULT_LISTEN_ADDR};
+    use super::{asset_for, browser_enabled, DEFAULT_LISTEN_ADDR};
+    use axum::http::StatusCode;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn binary_listens_on_loopback_17321() {
@@ -746,5 +875,39 @@ mod tests {
         assert!(!browser_enabled(Some("0")));
         assert!(browser_enabled(None));
         assert!(browser_enabled(Some("1")));
+    }
+
+    #[test]
+    fn dist_index_is_served_and_a_missing_dist_says_so() {
+        let missing = std::env::temp_dir().join(format!(
+            "photo-tool-dist-missing-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let missing_page = asset_for(&missing, "/");
+        let missing_body = String::from_utf8(missing_page.body).unwrap();
+        assert_eq!(missing_page.status, StatusCode::NOT_FOUND);
+        assert!(
+            missing_body.to_ascii_lowercase().contains("dist"),
+            "{missing_body}"
+        );
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dist = std::env::temp_dir().join(format!("photo-tool-dist-{id}"));
+        fs::create_dir_all(dist.join("assets")).unwrap();
+        fs::write(dist.join("index.html"), b"<!doctype html><html></html>").unwrap();
+        fs::write(dist.join("assets/app.js"), b"console.log(1)").unwrap();
+        let page = asset_for(&dist, "/");
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(String::from_utf8(page.body).unwrap().contains("<html"));
+        let script = asset_for(&dist, "/assets/app.js");
+        assert_eq!(script.status, StatusCode::OK);
+        assert_eq!(script.body, b"console.log(1)");
+        let escaped = asset_for(&dist, "/../secret");
+        assert_eq!(escaped.status, StatusCode::NOT_FOUND);
+        let _ = fs::remove_dir_all(&dist);
     }
 }
