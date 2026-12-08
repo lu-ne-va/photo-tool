@@ -149,18 +149,55 @@ fn folder_named<'a>(folders: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("folder {name} missing from {folders}"))
 }
 
-fn wait_for_copies(addr: SocketAddr, scope_id: i64) -> (i64, Value) {
+fn post_scan(addr: SocketAddr, root: &str) -> i64 {
+    let (status, bytes) = exchange(
+        addr,
+        "POST",
+        "/api/scans",
+        Some(&json!({ "root": root }).to_string()),
+    );
+    assert!(
+        (200..300).contains(&status),
+        "POST /api/scans -> {status} {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    body["runId"].as_i64().unwrap()
+}
+
+fn wait_for_finished_run(addr: SocketAddr, run_id: i64) -> Value {
+    let start = Instant::now();
+    loop {
+        if start.elapsed() > Duration::from_secs(60) {
+            panic!("timed out waiting for run {run_id}");
+        }
+        let progress = get_json(addr, &format!("/api/runs/{run_id}"));
+        if progress["finished"] == json!(true) {
+            return progress;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn scan_id_from_progress(progress: &Value) -> i64 {
+    progress["scanId"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("expected scanId in {progress}"))
+}
+
+fn wait_for_copies(addr: SocketAddr, run_id: i64) -> (i64, Value) {
     let start = Instant::now();
     loop {
         if start.elapsed() > Duration::from_secs(60) {
             panic!("timed out waiting for the duplicate group");
         }
-        let progress = get_json(addr, &format!("/api/scans/{scope_id}"));
+        let progress = get_json(addr, &format!("/api/runs/{run_id}"));
         if progress["finished"] != json!(true) {
             thread::sleep(Duration::from_millis(50));
             continue;
         }
-        let folders = get_json(addr, &format!("/api/scopes/{scope_id}/folders"));
+        let scan_id = scan_id_from_progress(&progress);
+        let folders = get_json(addr, &format!("/api/scans/{scan_id}/folders"));
         if folders
             .as_array()
             .unwrap()
@@ -207,24 +244,15 @@ fn server_binds_loopback_and_trashes_only_checked_members() {
         "GET / -> {root_status} {root_body}"
     );
 
-    let started = {
-        let (status, bytes) = exchange(
-            addr,
-            "POST",
-            "/api/scans",
-            Some(&json!({ "root": server.root.to_str().unwrap() }).to_string()),
-        );
-        assert!(
-            (200..300).contains(&status),
-            "POST /api/scans -> {status} {}",
-            String::from_utf8_lossy(&bytes)
-        );
-        serde_json::from_slice::<Value>(&bytes).unwrap()
+    let root = server.root.to_str().unwrap();
+    let run_id = post_scan(addr, root);
+    let (copies_id, groups) = wait_for_copies(addr, run_id);
+    let scan_id = {
+        let progress = wait_for_finished_run(addr, run_id);
+        scan_id_from_progress(&progress)
     };
-    let scope_id = started["scopeId"].as_i64().unwrap();
-    let (copies_id, groups) = wait_for_copies(addr, scope_id);
 
-    let folders = get_json(addr, &format!("/api/scopes/{scope_id}/folders"));
+    let folders = get_json(addr, &format!("/api/scans/{scan_id}/folders"));
     let empty = folder_named(&folders, "empty");
     let copies = folder_named(&folders, "copies");
     assert_eq!(empty["tag"], json!("clear"));
@@ -238,10 +266,10 @@ fn server_binds_loopback_and_trashes_only_checked_members() {
         &format!("/api/folders/{empty_id}/resolved"),
         json!({ "resolved": true }),
     );
-    let folders = get_json(addr, &format!("/api/scopes/{scope_id}/folders"));
+    let folders = get_json(addr, &format!("/api/scans/{scan_id}/folders"));
     assert_eq!(folder_named(&folders, "empty")["tag"], json!("resolved"));
 
-    let progress = get_json(addr, &format!("/api/scans/{scope_id}"));
+    let progress = get_json(addr, &format!("/api/runs/{run_id}"));
     assert!(progress["filesSeen"].as_u64().unwrap() >= 2);
     assert!(progress.get("filesHashed").is_some());
     assert!(progress.get("photosCompared").is_some());
@@ -319,51 +347,85 @@ fn server_binds_loopback_and_trashes_only_checked_members() {
     let (stop_status, _) = exchange(
         addr,
         "POST",
-        &format!("/api/scans/{scope_id}/stop"),
+        &format!("/api/runs/{run_id}/stop"),
         Some("{}"),
     );
     assert!((200..300).contains(&stop_status));
 }
 
 #[test]
+fn scans_list_empty_then_one_after_successful_finish() {
+    let server = TestServer::start();
+    let addr = server.addr;
+    let root = server.root.to_str().unwrap();
+
+    let empty = get_json(addr, "/api/scans");
+    assert_eq!(empty["scans"], json!([]));
+
+    let run_id = post_scan(addr, root);
+    let progress = wait_for_finished_run(addr, run_id);
+    let scan_id = scan_id_from_progress(&progress);
+
+    let list = get_json(addr, "/api/scans");
+    let scans = list["scans"].as_array().unwrap();
+    assert_eq!(scans.len(), 1);
+    assert_eq!(scans[0]["id"], json!(scan_id));
+
+    let folders = get_json(addr, &format!("/api/scans/{scan_id}/folders"));
+    assert!(folder_named(&folders, "copies").is_object());
+}
+
+#[test]
+fn fourth_successful_scan_evicts_oldest_from_list() {
+    let server = TestServer::start();
+    let addr = server.addr;
+    let root = server.root.to_str().unwrap();
+
+    let mut finished_scan_ids = Vec::new();
+    for _ in 0..4 {
+        let run_id = post_scan(addr, root);
+        let progress = wait_for_finished_run(addr, run_id);
+        finished_scan_ids.push(scan_id_from_progress(&progress));
+    }
+
+    let list = get_json(addr, "/api/scans");
+    let ids: Vec<i64> = list["scans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids, vec![finished_scan_ids[3], finished_scan_ids[2], finished_scan_ids[1]]);
+}
+
+#[test]
+fn stopped_scan_does_not_appear_in_list() {
+    let server = TestServer::start();
+    let addr = server.addr;
+    let root = server.root.to_str().unwrap();
+
+    let run_id = post_scan(addr, root);
+    post_ok(addr, &format!("/api/runs/{run_id}/stop"), json!({}));
+    let progress = wait_for_finished_run(addr, run_id);
+    assert_eq!(progress["stopped"], json!(true));
+    assert!(progress.get("scanId").is_some());
+
+    let list = get_json(addr, "/api/scans");
+    assert_eq!(list["scans"], json!([]));
+}
+
+#[test]
 fn failed_rescan_returns_an_error_instead_of_the_previous_review() {
     let server = TestServer::start();
     let addr = server.addr;
-    let started = {
-        let (status, bytes) = exchange(
-            addr,
-            "POST",
-            "/api/scans",
-            Some(&json!({ "root": server.root.to_str().unwrap() }).to_string()),
-        );
-        assert!(
-            (200..300).contains(&status),
-            "{}",
-            String::from_utf8_lossy(&bytes)
-        );
-        serde_json::from_slice::<Value>(&bytes).unwrap()
-    };
-    let scope_id = started["scopeId"].as_i64().unwrap();
-    let _ = wait_for_copies(addr, scope_id);
+    let root = server.root.to_str().unwrap();
+    let run_id = post_scan(addr, root);
+    let _ = wait_for_copies(addr, run_id);
 
     fs::remove_dir_all(&server.root).unwrap();
     fs::write(&server.root, b"not-a-directory").unwrap();
-    let again = {
-        let (status, bytes) = exchange(
-            addr,
-            "POST",
-            "/api/scans",
-            Some(&json!({ "root": server.root.to_str().unwrap() }).to_string()),
-        );
-        assert!(
-            (200..300).contains(&status),
-            "{}",
-            String::from_utf8_lossy(&bytes)
-        );
-        serde_json::from_slice::<Value>(&bytes).unwrap()
-    };
-    let failed_scope = again["scopeId"].as_i64().unwrap();
-    assert_eq!(failed_scope, scope_id);
+    let failed_run = post_scan(addr, root);
 
     let start = Instant::now();
     let mut last = Value::Null;
@@ -371,7 +433,7 @@ fn failed_rescan_returns_an_error_instead_of_the_previous_review() {
         if start.elapsed() > Duration::from_secs(15) {
             panic!("scan did not report an error: {last}");
         }
-        let (status, bytes) = exchange(addr, "GET", &format!("/api/scans/{failed_scope}"), None);
+        let (status, bytes) = exchange(addr, "GET", &format!("/api/runs/{failed_run}"), None);
         assert!(
             (200..300).contains(&status),
             "GET scan -> {status} {}",
@@ -383,6 +445,7 @@ fn failed_rescan_returns_an_error_instead_of_the_previous_review() {
             .and_then(|value| value.as_str())
             .is_some_and(|message| !message.is_empty())
         {
+            assert!(last.get("scanId").is_none());
             break;
         }
         thread::sleep(Duration::from_millis(30));

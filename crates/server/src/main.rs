@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,8 +15,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use photo_core::{
-    app_support_dir, ensure_thumbnail, folder_tree, group_detail, groups_for_folder, move_to_trash,
-    open_store, rename_member, run_scan, FolderNode, FolderTag, MemberKind, MemberView, Progress,
+    app_support_dir, ensure_thumbnail, folder_tree, group_detail, groups_for_folder, list_saved_scans,
+    move_to_trash, open_store, rename_member, run_scan, FolderNode, FolderTag, MemberKind, MemberView,
+    Progress, ScanSummary,
     RenameError, ScanError, Store, StoreError, WalkError,
 };
 use rusqlite::{Connection, OptionalExtension};
@@ -29,7 +30,8 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:17321";
 struct App {
     store: Arc<Mutex<Store>>,
     database: PathBuf,
-    scans: Arc<Mutex<HashMap<i64, Arc<ScanRun>>>>,
+    runs: Arc<Mutex<HashMap<i64, Arc<ScanRun>>>>,
+    next_run_id: Arc<AtomicI64>,
 }
 
 struct ScanRun {
@@ -38,6 +40,7 @@ struct ScanRun {
     finished: AtomicBool,
     stopped: AtomicBool,
     error: Mutex<Option<String>>,
+    scan_id: Mutex<Option<i64>>,
 }
 
 struct ApiError {
@@ -117,7 +120,7 @@ struct MemberRow {
     path: PathBuf,
     checked: bool,
     group_id: i64,
-    scope_id: i64,
+    scan_id: i64,
 }
 
 fn main() {
@@ -133,7 +136,8 @@ fn main() {
     let app = App {
         store: Arc::new(Mutex::new(store)),
         database,
-        scans: Arc::new(Mutex::new(HashMap::new())),
+        runs: Arc::new(Mutex::new(HashMap::new())),
+        next_run_id: Arc::new(AtomicI64::new(0)),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -202,11 +206,11 @@ fn router(app: App) -> Router {
     Router::new()
         .route("/api/settings", get(settings))
         .route("/api/pick-folder", post(pick_folder))
-        .route("/api/scans", post(create_scan))
-        .route("/api/scans/stop", post(stop_running_scans))
-        .route("/api/scans/:scope_id", get(scan_progress))
-        .route("/api/scans/:scope_id/stop", post(stop_scan))
-        .route("/api/scopes/:scope_id/folders", get(folders))
+        .route("/api/scans", get(list_scans).post(create_scan))
+        .route("/api/scans/:scan_id/folders", get(scan_folders))
+        .route("/api/runs/stop", post(stop_running_scans))
+        .route("/api/runs/:run_id", get(run_progress))
+        .route("/api/runs/:run_id/stop", post(stop_run))
         .route("/api/folders/:folder_id/resolved", post(post_resolved))
         .route("/api/folders/:folder_id/groups", get(folder_groups))
         .route("/api/groups/:group_id", get(group))
@@ -260,6 +264,25 @@ async fn settings(State(app): State<App>) -> Result<Json<Value>, ApiError> {
     Ok(Json(json!({ "lastRoot": root })))
 }
 
+async fn list_scans(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    let store = Arc::clone(&app.store);
+    let scans = blocking(move || {
+        let guard = store.lock().expect("store lock");
+        list_saved_scans(&guard).map_err(map_store)
+    })
+    .await?;
+    Ok(Json(json!({ "scans": scans.into_iter().map(scan_summary_json).collect::<Vec<_>>() })))
+}
+
+fn scan_summary_json(summary: ScanSummary) -> Value {
+    json!({
+        "id": summary.id,
+        "folderName": summary.folder_name,
+        "finishedAtMs": summary.finished_at_ms,
+        "root": summary.root.to_string_lossy(),
+    })
+}
+
 async fn create_scan(
     State(app): State<App>,
     Json(body): Json<ScanRequest>,
@@ -269,33 +292,34 @@ async fn create_scan(
         .map_err(|err| ApiError::bad_request(format!("{}: {err}", requested.display())))?;
     let store = Arc::clone(&app.store);
     let root = canonical.clone();
-    let scope_id = blocking(move || {
+    blocking(move || {
         let guard = store.lock().expect("store lock");
-        guard.set_last_root(&root).map_err(map_store)?;
-        guard.scope_id(&root).map_err(map_store)
+        guard.set_last_root(&root).map_err(map_store)
     })
     .await?;
 
+    let run_id = app.next_run_id.fetch_add(1, Ordering::SeqCst) + 1;
     let run = Arc::new(ScanRun {
         stop: AtomicBool::new(false),
         progress: Mutex::new(Progress::default()),
         finished: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
         error: Mutex::new(None),
+        scan_id: Mutex::new(None),
     });
-    app.scans
+    app.runs
         .lock()
-        .expect("scan lock")
-        .insert(scope_id, Arc::clone(&run));
+        .expect("run lock")
+        .insert(run_id, Arc::clone(&run));
 
     let database = app.database.clone();
     let scan_root = canonical;
     std::thread::Builder::new()
-        .name(format!("scan-{scope_id}"))
+        .name(format!("scan-run-{run_id}"))
         .spawn(move || run_scan_thread(database, scan_root, run))
         .map_err(|err| ApiError::internal(err.to_string()))?;
 
-    Ok(Json(json!({ "scopeId": scope_id })))
+    Ok(Json(json!({ "runId": run_id })))
 }
 
 fn run_scan_thread(database: PathBuf, root: PathBuf, run: Arc<ScanRun>) {
@@ -317,6 +341,7 @@ fn run_scan_thread(database: PathBuf, root: PathBuf, run: Arc<ScanRun>) {
                 eprintln!("scan finished without lookalike matching: {message}");
             }
             run.stopped.store(outcome.stopped, Ordering::SeqCst);
+            *run.scan_id.lock().expect("scan id lock") = Some(outcome.scan_id);
         }
         Err(err) => {
             let message = scan_error_message(&err);
@@ -327,66 +352,61 @@ fn run_scan_thread(database: PathBuf, root: PathBuf, run: Arc<ScanRun>) {
     run.finished.store(true, Ordering::SeqCst);
 }
 
-async fn scan_progress(
+async fn run_progress(
     State(app): State<App>,
-    AxumPath(scope_id): AxumPath<i64>,
+    AxumPath(run_id): AxumPath<i64>,
 ) -> Result<Json<Value>, ApiError> {
-    if let Some(run) = app.scans.lock().expect("scan lock").get(&scope_id).cloned() {
-        if let Some(message) = run.error.lock().expect("scan error").clone() {
-            let progress = *run.progress.lock().expect("progress lock");
-            return Ok(Json(progress_with_error(progress, message)));
-        }
-        if !run.finished.load(Ordering::SeqCst) {
-            let progress = *run.progress.lock().expect("progress lock");
-            let stopped = run.stop.load(Ordering::SeqCst) || run.stopped.load(Ordering::SeqCst);
-            return Ok(Json(progress_json(progress, stopped, false)));
-        }
+    let run = app
+        .runs
+        .lock()
+        .expect("run lock")
+        .get(&run_id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found(format!("unknown run {run_id}")))?;
+    if let Some(message) = run.error.lock().expect("scan error").clone() {
+        let progress = *run.progress.lock().expect("progress lock");
+        return Ok(Json(progress_with_error(progress, message)));
     }
-    let store = Arc::clone(&app.store);
-    let database = app.database.clone();
-    let (progress, stopped) = blocking(move || {
-        let guard = store.lock().expect("store lock");
-        let progress = guard.progress(scope_id).map_err(map_store)?;
-        let stopped = read_stopped(&database, scope_id)?;
-        Ok((progress, stopped))
-    })
-    .await?;
-    Ok(Json(progress_json(progress, stopped, true)))
+    let progress = *run.progress.lock().expect("progress lock");
+    let stopped = run.stop.load(Ordering::SeqCst) || run.stopped.load(Ordering::SeqCst);
+    let finished = run.finished.load(Ordering::SeqCst);
+    let scan_id = run.scan_id.lock().expect("scan id lock").clone();
+    Ok(Json(progress_json(
+        progress,
+        stopped,
+        finished,
+        if finished { scan_id } else { None },
+    )))
 }
 
 async fn stop_running_scans(State(app): State<App>) -> StatusCode {
-    let runs = app.scans.lock().expect("scan lock");
+    let runs = app.runs.lock().expect("run lock");
     for run in runs.values() {
         run.stop.store(true, Ordering::SeqCst);
     }
     StatusCode::NO_CONTENT
 }
 
-async fn stop_scan(
+async fn stop_run(
     State(app): State<App>,
-    AxumPath(scope_id): AxumPath<i64>,
+    AxumPath(run_id): AxumPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    if let Some(run) = app.scans.lock().expect("scan lock").get(&scope_id) {
+    if let Some(run) = app.runs.lock().expect("run lock").get(&run_id) {
         run.stop.store(true, Ordering::SeqCst);
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    let database = app.database.clone();
-    let exists = blocking(move || scope_exists(&database, scope_id)).await?;
-    if exists {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(ApiError::not_found(format!("unknown scope {scope_id}")))
+        Err(ApiError::not_found(format!("unknown run {run_id}")))
     }
 }
 
-async fn folders(
+async fn scan_folders(
     State(app): State<App>,
-    AxumPath(scope_id): AxumPath<i64>,
+    AxumPath(scan_id): AxumPath<i64>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let store = Arc::clone(&app.store);
     let nodes = blocking(move || {
         let guard = store.lock().expect("store lock");
-        folder_tree(&guard, scope_id).map_err(map_store)
+        folder_tree(&guard, scan_id).map_err(map_store)
     })
     .await?;
     Ok(Json(nodes.into_iter().map(folder_json).collect()))
@@ -499,14 +519,14 @@ async fn thumb(
 ) -> Result<Response, ApiError> {
     let database = app.database.clone();
     let store = Arc::clone(&app.store);
-    let (path, scope_id) = blocking(move || {
+    let (path, scan_id) = blocking(move || {
         let _guard = store.lock().expect("store lock");
         member_location(&database, member_id)
     })
     .await?;
     let database = app.database.clone();
     let (bytes, content_type) = blocking(move || {
-        let thumb = ensure_thumbnail(&database, scope_id, member_id, &path)
+        let thumb = ensure_thumbnail(&database, scan_id, member_id, &path)
             .map_err(|err| ApiError::not_found(scan_error_message(&err)))?;
         let content_type = content_type_for(&thumb);
         let bytes = read_file(&thumb)?;
@@ -524,7 +544,7 @@ async fn preview(
     let store = Arc::clone(&app.store);
     let (bytes, content_type) = blocking(move || {
         let _guard = store.lock().expect("store lock");
-        let (path, _scope_id) = member_location(&database, member_id)?;
+        let (path, _scan_id) = member_location(&database, member_id)?;
         let content_type = content_type_for(&path);
         let bytes = read_file(&path)?;
         Ok((bytes, content_type))
@@ -560,7 +580,7 @@ fn trash_checked_members(
                 if outcome.trashed {
                     conn.execute("DELETE FROM group_member WHERE id = ?1", [member_id])
                         .map_err(|err| ApiError::internal(err.to_string()))?;
-                    let _ = fs::remove_file(thumbnail_file(database, member.scope_id, *member_id));
+                    let _ = fs::remove_file(thumbnail_file(database, member.scan_id, *member_id));
                     trashed.push(*member_id);
                 } else {
                     let message = outcome
@@ -600,7 +620,7 @@ fn trash_error(member_id: i64, message: impl Into<String>) -> TrashErrorBody {
 fn load_member(conn: &Connection, member_id: i64) -> Result<Option<MemberRow>, ApiError> {
     let row = conn
         .query_row(
-            "SELECT m.path, m.checked, m.group_id, g.scope_id
+            "SELECT m.path, m.checked, m.group_id, g.scan_id
              FROM group_member m
              JOIN duplicate_group g ON g.id = m.group_id
              WHERE m.id = ?1",
@@ -616,11 +636,11 @@ fn load_member(conn: &Connection, member_id: i64) -> Result<Option<MemberRow>, A
         )
         .optional()
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    Ok(row.map(|(path, checked, group_id, scope_id)| MemberRow {
+    Ok(row.map(|(path, checked, group_id, scan_id)| MemberRow {
         path: PathBuf::from(path),
         checked: checked != 0,
         group_id,
-        scope_id,
+        scan_id,
     }))
 }
 
@@ -640,7 +660,7 @@ fn member_location(database: &Path, member_id: i64) -> Result<(PathBuf, i64), Ap
     let conn = open_sql(database)?;
     let row = conn
         .query_row(
-            "SELECT m.path, g.scope_id
+            "SELECT m.path, g.scan_id
              FROM group_member m
              JOIN duplicate_group g ON g.id = m.group_id
              WHERE m.id = ?1",
@@ -650,7 +670,7 @@ fn member_location(database: &Path, member_id: i64) -> Result<(PathBuf, i64), Ap
         .optional()
         .map_err(|err| ApiError::internal(err.to_string()))?;
     match row {
-        Some((path, scope_id)) => Ok((PathBuf::from(path), scope_id)),
+        Some((path, scan_id)) => Ok((PathBuf::from(path), scan_id)),
         None => Err(ApiError::not_found(format!("unknown member {member_id}"))),
     }
 }
@@ -662,41 +682,13 @@ fn open_sql(database: &Path) -> Result<Connection, ApiError> {
     Ok(conn)
 }
 
-fn read_stopped(database: &Path, scope_id: i64) -> Result<bool, ApiError> {
-    let conn = open_sql(database)?;
-    let stopped: i64 = conn
-        .query_row(
-            "SELECT stopped FROM scope WHERE id = ?1",
-            [scope_id],
-            |row| row.get(0),
-        )
-        .map_err(|err| match err {
-            rusqlite::Error::QueryReturnedNoRows => {
-                ApiError::not_found(format!("unknown scope {scope_id}"))
-            }
-            other => ApiError::internal(other.to_string()),
-        })?;
-    Ok(stopped != 0)
-}
-
-fn scope_exists(database: &Path, scope_id: i64) -> Result<bool, ApiError> {
-    let conn = open_sql(database)?;
-    let found = conn
-        .query_row("SELECT 1 FROM scope WHERE id = ?1", [scope_id], |row| {
-            row.get::<_, i64>(0)
-        })
-        .optional()
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    Ok(found.is_some())
-}
-
-fn thumbnail_file(database: &Path, scope_id: i64, member_id: i64) -> PathBuf {
+fn thumbnail_file(database: &Path, scan_id: i64, member_id: i64) -> PathBuf {
     let parent = match database.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
     };
     parent
-        .join(scope_id.to_string())
+        .join(scan_id.to_string())
         .join(format!("{member_id}.jpg"))
 }
 
@@ -737,8 +729,13 @@ fn bytes_response(bytes: Vec<u8>, content_type: &'static str) -> Response {
         .into_response()
 }
 
-fn progress_json(progress: Progress, stopped: bool, finished: bool) -> Value {
-    json!({
+fn progress_json(
+    progress: Progress,
+    stopped: bool,
+    finished: bool,
+    scan_id: Option<i64>,
+) -> Value {
+    let mut body = json!({
         "filesSeen": progress.files_seen,
         "filesHashed": progress.files_hashed,
         "photosCompared": progress.photos_compared,
@@ -746,11 +743,15 @@ fn progress_json(progress: Progress, stopped: bool, finished: bool) -> Value {
         "skipped": progress.skipped,
         "stopped": stopped,
         "finished": finished,
-    })
+    });
+    if let Some(scan_id) = scan_id {
+        body["scanId"] = json!(scan_id);
+    }
+    body
 }
 
 fn progress_with_error(progress: Progress, message: String) -> Value {
-    let mut body = progress_json(progress, false, true);
+    let mut body = progress_json(progress, false, true, None);
     body["error"] = json!(message);
     body
 }
