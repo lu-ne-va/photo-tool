@@ -140,6 +140,21 @@ fn post_ok(addr: SocketAddr, path: &str, body: Value) {
     );
 }
 
+fn post_json(addr: SocketAddr, path: &str, body: &Value) -> Value {
+    let (status, bytes) = exchange(addr, "POST", path, Some(&body.to_string()));
+    assert!(
+        (200..300).contains(&status),
+        "POST {path} -> {status} {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+        panic!(
+            "POST {path} was not json ({err}): {}",
+            String::from_utf8_lossy(&bytes)
+        )
+    })
+}
+
 fn folder_named<'a>(folders: &'a Value, name: &str) -> &'a Value {
     folders
         .as_array()
@@ -425,6 +440,40 @@ fn folder_file_media() {
         None,
     );
     assert_eq!(outside_status, 404);
+}
+
+#[test]
+fn trash_loose_folder_file() {
+    let server = TestServer::start();
+    let addr = server.addr;
+    let root = server.root.to_str().unwrap();
+    let run_id = post_scan(addr, root);
+    let (folder_id, _groups) = wait_for_copies(addr, run_id);
+
+    let loose_path = server.root.join("copies/only.jpg");
+    RgbImage::from_fn(8, 8, |x, y| image::Rgb([(x * 11) as u8, (y * 7) as u8, 40]))
+        .save(&loose_path)
+        .unwrap();
+    let outside = server.dir.join("secret.jpg");
+    fs::write(&outside, b"keep").unwrap();
+
+    let relative = "copies/only.jpg";
+    let trashed = post_json(
+        addr,
+        &format!("/api/folders/{folder_id}/trash"),
+        &json!({ "paths": [relative] }),
+    );
+    assert_eq!(trashed["trashed"], json!([relative]));
+    assert!(!loose_path.exists());
+
+    let denied = post_json(
+        addr,
+        &format!("/api/folders/{folder_id}/trash"),
+        &json!({ "paths": ["../secret.jpg"] }),
+    );
+    assert_eq!(denied["errors"][0]["path"], "../secret.jpg");
+    assert!(!loose_path.exists());
+    assert!(outside.exists());
 }
 
 #[test]

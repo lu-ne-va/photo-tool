@@ -166,6 +166,23 @@ struct TrashRequest {
     member_ids: Vec<i64>,
 }
 
+#[derive(Deserialize)]
+struct FolderTrashRequest {
+    paths: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+struct FolderTrashError {
+    path: String,
+    message: String,
+}
+
+#[derive(serde::Serialize)]
+struct FolderTrashResponse {
+    trashed: Vec<String>,
+    errors: Vec<FolderTrashError>,
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TrashErrorBody {
@@ -282,6 +299,7 @@ fn router(app: App) -> Router {
             "/api/folders/:folder_id/file/preview",
             get(folder_file_preview),
         )
+        .route("/api/folders/:folder_id/trash", post(trash_folder_files))
         .route("/api/groups/:group_id", get(group))
         .route("/api/groups/:group_id/trash", post(trash_group))
         .route("/api/members/:member_id/checked", post(post_checked))
@@ -788,6 +806,55 @@ async fn post_checked(
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn trash_folder_files(
+    State(app): State<App>,
+    AxumPath(folder_id): AxumPath<i64>,
+    Json(body): Json<FolderTrashRequest>,
+) -> Result<Json<FolderTrashResponse>, ApiError> {
+    let store = Arc::clone(&app.store);
+    let database = app.database.clone();
+    blocking(move || {
+        let _guard = store.lock().expect("store lock");
+        trash_loose_paths(&database, folder_id, &body.paths)
+    })
+    .await
+    .map(Json)
+}
+
+fn trash_loose_paths(
+    database: &Path,
+    folder_id: i64,
+    paths: &[String],
+) -> Result<FolderTrashResponse, ApiError> {
+    let mut trashed = Vec::new();
+    let mut errors = Vec::new();
+    for path in paths {
+        match file_in_folder(database, folder_id, path) {
+            Ok(absolute) => {
+                let outcome = move_to_trash(std::slice::from_ref(&absolute));
+                let outcome = &outcome[0];
+                if outcome.trashed {
+                    trashed.push(path.clone());
+                } else {
+                    let message = outcome
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| "trash failed".to_string());
+                    errors.push(FolderTrashError {
+                        path: path.clone(),
+                        message,
+                    });
+                }
+            }
+            Err(err) => errors.push(FolderTrashError {
+                path: path.clone(),
+                message: err.message,
+            }),
+        }
+    }
+    Ok(FolderTrashResponse { trashed, errors })
 }
 
 async fn trash_group(
