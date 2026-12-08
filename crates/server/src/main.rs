@@ -16,7 +16,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use photo_core::{
-    app_support_dir, ensure_thumbnail, folder_tree, group_detail, groups_for_folder, list_saved_scans,
+    app_support_dir, ensure_thumbnail, files_for_folder, folder_tree, group_detail, groups_for_folder,
+    list_saved_scans,
     move_to_trash, open_store, rename_member, run_scan, FolderNode, FolderTag, LookalikeThresholds,
     MatchOptions, MemberKind, MemberView, Progress, ScanSummary, RenameError, ScanError, Store,
     StoreError, WalkError,
@@ -275,6 +276,7 @@ fn router(app: App) -> Router {
         .route("/api/runs/:run_id/stop", post(stop_run))
         .route("/api/folders/:folder_id/resolved", post(post_resolved))
         .route("/api/folders/:folder_id/groups", get(folder_groups))
+        .route("/api/folders/:folder_id/files", get(folder_files))
         .route("/api/groups/:group_id", get(group))
         .route("/api/groups/:group_id/trash", post(trash_group))
         .route("/api/members/:member_id/checked", post(post_checked))
@@ -525,6 +527,33 @@ async fn folder_groups(
                     "filesFromFolder": group.files_from_folder,
                     "copyCount": group.copy_count,
                     "thumbMemberId": group.thumb_member_id,
+                })
+            })
+            .collect(),
+    ))
+}
+
+async fn folder_files(
+    State(app): State<App>,
+    AxumPath(folder_id): AxumPath<i64>,
+) -> Result<Json<Vec<Value>>, ApiError> {
+    let store = Arc::clone(&app.store);
+    let files = blocking(move || {
+        let guard = store.lock().expect("store lock");
+        files_for_folder(&guard, folder_id).map_err(map_store)
+    })
+    .await?;
+    Ok(Json(
+        files
+            .into_iter()
+            .map(|file| {
+                json!({
+                    "name": file.name,
+                    "relativePath": file.relative_path,
+                    "contentCreated": file.content_created,
+                    "memberId": file.member_id,
+                    "groupId": file.group_id,
+                    "groupCopyCount": file.group_copy_count,
                 })
             })
             .collect(),

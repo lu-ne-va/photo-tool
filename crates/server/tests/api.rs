@@ -355,6 +355,42 @@ fn server_binds_loopback_and_trashes_only_checked_members() {
 }
 
 #[test]
+fn folder_files() {
+    let server = TestServer::start();
+    let addr = server.addr;
+    let root = server.root.to_str().unwrap();
+    let run_id = post_scan(addr, root);
+    let (folder_id, _groups) = wait_for_copies(addr, run_id);
+
+    let only = server.root.join("copies/only.jpg");
+    RgbImage::from_fn(8, 8, |x, y| image::Rgb([(x * 11) as u8, (y * 7) as u8, 40]))
+        .save(&only)
+        .unwrap();
+
+    let files = get_json(addr, &format!("/api/folders/{folder_id}/files"));
+    let loose = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["name"] == "only.jpg")
+        .unwrap();
+    assert_eq!(loose["memberId"], json!(null));
+    assert_eq!(loose["groupId"], json!(null));
+    assert!(
+        files
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["groupId"].is_i64())
+    );
+    assert!(files
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|file| !file["relativePath"].as_str().unwrap().contains("backup")));
+}
+
+#[test]
 fn scans_list_empty_then_one_after_successful_finish() {
     let server = TestServer::start();
     let addr = server.addr;
