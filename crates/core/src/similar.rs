@@ -40,6 +40,36 @@ pub fn color_signature(img: &DynamicImage) -> ColorSignature {
     ColorSignature { bins }
 }
 
+impl ColorSignature {
+    /// Length-prefixed little-endian histogram bins.
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(4 + self.bins.len() * 4);
+        let count = u32::try_from(self.bins.len()).expect("histogram bin count fits in u32");
+        bytes.extend_from_slice(&count.to_le_bytes());
+        for bin in &self.bins {
+            bytes.extend_from_slice(&bin.to_le_bytes());
+        }
+        bytes
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let count_bytes: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+        let count = u32::from_le_bytes(count_bytes) as usize;
+        if count != BIN_COUNT {
+            return None;
+        }
+        let rest = bytes.get(4..)?;
+        if rest.len() != BIN_COUNT * 4 {
+            return None;
+        }
+        let mut bins = [0u32; BIN_COUNT];
+        for (index, chunk) in rest.chunks_exact(4).enumerate() {
+            bins[index] = u32::from_le_bytes(chunk.try_into().ok()?);
+        }
+        Some(Self { bins })
+    }
+}
+
 /// Histogram intersection, as a whole-number percent in 0–100.
 pub fn color_percent(left: &ColorSignature, right: &ColorSignature) -> u8 {
     let left_total: u64 = left.bins.iter().map(|count| u64::from(*count)).sum();
