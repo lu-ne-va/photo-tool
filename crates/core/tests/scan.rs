@@ -152,15 +152,27 @@ fn scan_groups_fixture_and_skips_unreadable_and_shortcut() {
     assert!(has_exact_pair(&groups, "photo.jpg"));
     assert!(has_exact_pair(&groups, "movie.mp4"));
     assert!(has_exact_pair(&groups, "note.txt"));
-    for name in ["crop.jpg", "turned.jpg", "recompressed.jpg", "checker.jpg"] {
+    for name in ["crop.jpg", "turned.jpg", "recompressed.jpg"] {
         assert!(
-            !groups.iter().any(|group| group
-                .members
-                .iter()
-                .any(|member| member.path.ends_with(name))),
+            groups.iter().any(|group| group.members.iter().any(|member| {
+                member.path.ends_with(name) && member.kind == MemberKind::Similar
+            })),
+            "{name} should join the photo as a lookalike"
+        );
+        assert!(
+            !groups.iter().any(|group| group.members.iter().any(|member| {
+                member.path.ends_with(name) && member.kind == MemberKind::Exact
+            })),
             "{name} is not an exact copy"
         );
     }
+    assert!(
+        !groups.iter().any(|group| group
+            .members
+            .iter()
+            .any(|member| member.path.ends_with("checker.jpg"))),
+        "checker.jpg is a different picture"
+    );
     assert!(!groups.iter().any(|group| group
         .members
         .iter()
@@ -275,8 +287,21 @@ fn a_crop_is_not_an_exact_group() {
     let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
     let groups = store.groups(outcome.scope_id).unwrap();
     assert!(
-        groups.is_empty(),
+        !groups.iter().any(|group| group
+            .members
+            .iter()
+            .any(|member| member.kind == MemberKind::Exact)),
         "a crop is not an exact copy: {groups:?}"
+    );
+    assert!(
+        groups.iter().any(|group| {
+            group.members.iter().any(|member| {
+                member.path.ends_with("crop.jpg") && member.kind == MemberKind::Similar
+            }) && group.members.iter().any(|member| {
+                member.path.ends_with("original.jpg") && member.kind == MemberKind::Similar
+            })
+        }),
+        "a crop joins as a lookalike: {groups:?}"
     );
 }
 

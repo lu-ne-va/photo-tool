@@ -7,10 +7,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::DynamicImage;
 
-use crate::{groups_from_exact, with_name_matches, NameCandidate};
 use crate::hash::{content_hash, prefix_hash, ContentHash, ExactGroup, HashError};
+use crate::similar::SimilarError;
 use crate::store::{Store, StoreError};
 use crate::walk::{list_files_with_skips, FileEntry, WalkError};
+use crate::{
+    color_percent, groups_from_exact, lookalike_score, photo_features, with_lookalike_matches,
+    with_name_matches, LookalikePhoto, NameCandidate, PhotoFeatures,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Progress {
@@ -75,7 +79,31 @@ pub fn run_scan(
             size: file.size,
         })
         .collect();
-    let groups = with_name_matches(groups_from_exact(exact), &photos);
+    let mut groups = with_name_matches(groups_from_exact(exact), &photos);
+    let embedded = embed_photos(
+        store,
+        &exact_files,
+        stop,
+        &mut progress,
+        &mut stopped,
+        &on_progress,
+    )?;
+    let lookalikes: Vec<LookalikePhoto> = photos
+        .iter()
+        .filter(|photo| embedded.contains_key(&photo.path))
+        .map(|photo| LookalikePhoto {
+            path: photo.path.clone(),
+            size: photo.size,
+        })
+        .collect();
+    groups = with_lookalike_matches(groups, &lookalikes, |candidate, reference| {
+        let candidate = embedded.get(candidate)?;
+        let reference = embedded.get(reference)?;
+        Some((
+            lookalike_score(candidate, reference),
+            color_percent(&candidate.color, &reference.color),
+        ))
+    });
 
     let (scope_id, members) = store.write_scan(&root, &groups, progress, stopped)?;
     if !stopped {
@@ -215,6 +243,56 @@ fn exact_groups_from_hashes(files: &[(FileEntry, ContentHash)]) -> Vec<ExactGrou
     }
     groups.sort_by(|left, right| left.paths[0].cmp(&right.paths[0]));
     groups
+}
+
+/// Cache or compute one embedding per photo. `photos_compared` counts each photo
+/// visited, including a cache hit, so a stop mid-loop keeps the embeddings so far.
+fn embed_photos(
+    store: &Store,
+    files: &[(FileEntry, ContentHash)],
+    stop: &AtomicBool,
+    progress: &mut Progress,
+    stopped: &mut bool,
+    on_progress: &impl Fn(Progress),
+) -> Result<HashMap<PathBuf, PhotoFeatures>, ScanError> {
+    let mut embedded = HashMap::new();
+    for (file, _) in files {
+        if stop.load(Ordering::SeqCst) {
+            *stopped = true;
+            break;
+        }
+        if !is_photo(&file.path) {
+            continue;
+        }
+        let features = match store.cached_embedding(&file.path, file.size, file.modified_ms) {
+            Some(features) => features,
+            None => match photo_features(&file.path) {
+                Ok(features) => {
+                    store.save_embedding(&file.path, file.size, file.modified_ms, &features)?;
+                    features
+                }
+                Err(SimilarError::Io { .. }) => {
+                    progress.skipped += 1;
+                    progress.photos_compared += 1;
+                    on_progress(*progress);
+                    continue;
+                }
+                Err(SimilarError::Model(message)) => {
+                    return Err(ScanError::Io {
+                        path: file.path.clone(),
+                        message,
+                    });
+                }
+            },
+        };
+        embedded.insert(file.path.clone(), features);
+        progress.photos_compared += 1;
+        on_progress(*progress);
+    }
+    if stop.load(Ordering::SeqCst) {
+        *stopped = true;
+    }
+    Ok(embedded)
 }
 
 const GENERATED_WIDTH: u32 = 500;
