@@ -124,7 +124,7 @@ fn scan_groups_recompress_as_similar_and_second_scan_uses_embedding_cache() {
     let first = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
     assert!(!first.stopped);
 
-    let groups = store.groups(first.scope_id).unwrap();
+    let groups = store.groups(first.scan_id).unwrap();
     assert_eq!(
         groups.len(),
         1,
@@ -150,8 +150,8 @@ fn scan_groups_recompress_as_similar_and_second_scan_uses_embedding_cache() {
 
     let cached = embedding_rows(&db);
     assert_eq!(cached.len(), 2, "each photo is embedded once: {cached:?}");
-    assert_eq!(store.progress(first.scope_id).unwrap().photos_compared, 2);
-    assert_eq!(store.progress(first.scope_id).unwrap().photos_matched, 2);
+    assert_eq!(store.progress(first.scan_id).unwrap().photos_compared, 2);
+    assert_eq!(store.progress(first.scan_id).unwrap().photos_matched, 2);
 
     let hashed = Arc::new(AtomicU64::new(u64::MAX));
     let compared = Arc::new(AtomicU64::new(0));
@@ -174,7 +174,7 @@ fn scan_groups_recompress_as_similar_and_second_scan_uses_embedding_cache() {
         "compare reports progress live"
     );
     assert_eq!(
-        store.progress(second.scope_id).unwrap().files_hashed,
+        store.progress(second.scan_id).unwrap().files_hashed,
         0,
         "unchanged files stay hash-cache hits"
     );
@@ -184,7 +184,7 @@ fn scan_groups_recompress_as_similar_and_second_scan_uses_embedding_cache() {
         "second scan must not rewrite embeddings"
     );
 
-    let again = store.groups(second.scope_id).unwrap();
+    let again = store.groups(second.scan_id).unwrap();
     assert!(again.iter().any(|group| {
         group.members.iter().any(|member| {
             member.kind == MemberKind::Similar && member.path.ends_with("recompress.jpg")
@@ -215,14 +215,14 @@ fn stop_during_compare_keeps_partial_groups() {
     .unwrap();
 
     assert!(outcome.stopped);
-    let progress = store.progress(outcome.scope_id).unwrap();
+    let progress = store.progress(outcome.scan_id).unwrap();
     assert!(progress.photos_compared >= 1);
     assert!(
         progress.photos_compared < 3,
         "compare should stop before every photo is embedded, got {}",
         progress.photos_compared
     );
-    let groups = store.groups(outcome.scope_id).unwrap();
+    let groups = store.groups(outcome.scan_id).unwrap();
     let exact = groups.iter().any(|group| {
         let copies: Vec<_> = group
             .members

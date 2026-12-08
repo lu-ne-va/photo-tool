@@ -72,12 +72,12 @@ struct StoredMember {
     checked: bool,
 }
 
-pub fn folder_tree(store: &Store, scope_id: i64) -> Result<Vec<FolderNode>, StoreError> {
-    let root = scope_root(store, scope_id)?;
+pub fn folder_tree(store: &Store, scan_id: i64) -> Result<Vec<FolderNode>, StoreError> {
+    let root = scan_root(store, scan_id)?;
     let dirs = collect_dirs(&root)?;
-    sync_folders(store, scope_id, &root, &dirs)?;
-    let folders = load_folders(store, scope_id)?;
-    let counts = direct_counts(store, scope_id, &root)?;
+    sync_folders(store, scan_id, &root, &dirs)?;
+    let folders = load_folders(store, scan_id)?;
+    let counts = direct_counts(store, scan_id, &root)?;
     let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
     for folder in &folders {
         if let Some(parent_id) = folder.parent_id {
@@ -113,8 +113,8 @@ pub fn folder_tree(store: &Store, scope_id: i64) -> Result<Vec<FolderNode>, Stor
 }
 
 pub fn groups_for_folder(store: &Store, folder_id: i64) -> Result<Vec<FolderGroupRef>, StoreError> {
-    let (scope_id, rel_path) = folder_location(store, folder_id)?;
-    let root = scope_root(store, scope_id)?;
+    let (scan_id, rel_path) = folder_location(store, folder_id)?;
+    let root = scan_root(store, scan_id)?;
     let conn = store.connection();
     let mut stmt = conn
         .prepare(
@@ -126,7 +126,7 @@ pub fn groups_for_folder(store: &Store, folder_id: i64) -> Result<Vec<FolderGrou
         )
         .map_err(sqlite_error)?;
     let rows = stmt
-        .query_map(params![scope_id], |row| {
+        .query_map(params![scan_id], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
@@ -195,7 +195,7 @@ pub fn group_detail(store: &Store, group_id: i64) -> Result<GroupDetail, StoreEr
         )
         .optional()
         .map_err(sqlite_error)?;
-    let Some((scope_id, largest_path, root)) = header else {
+    let Some((scan_id, largest_path, root)) = header else {
         return Err(StoreError::Sqlite(format!("unknown group {group_id}")));
     };
     let root = PathBuf::from(root);
@@ -227,7 +227,7 @@ pub fn group_detail(store: &Store, group_id: i64) -> Result<GroupDetail, StoreEr
         )));
     }
 
-    let resolved = resolved_folders(store, scope_id)?;
+    let resolved = resolved_folders(store, scan_id)?;
     let mut stored = Vec::with_capacity(members.len());
     for (id, path, size, percent, kind, checked) in members.drain(..) {
         stored.push(StoredMember {
@@ -281,7 +281,7 @@ pub fn group_detail(store: &Store, group_id: i64) -> Result<GroupDetail, StoreEr
 
 fn sync_folders(
     store: &Store,
-    scope_id: i64,
+    scan_id: i64,
     root: &Path,
     dirs: &[PathBuf],
 ) -> Result<(), StoreError> {
@@ -295,7 +295,7 @@ fn sync_folders(
             "INSERT INTO folder (scan_id, rel_path, name, resolved)
              VALUES (?1, ?2, ?3, 0)
              ON CONFLICT(scan_id, rel_path) DO UPDATE SET name = excluded.name",
-            params![scope_id, rel_path, name],
+            params![scan_id, rel_path, name],
         )
         .map_err(sqlite_error)?;
     }
@@ -304,7 +304,7 @@ fn sync_folders(
         .prepare("SELECT id, rel_path FROM folder WHERE scan_id = ?1")
         .map_err(sqlite_error)?;
     let existing = stmt
-        .query_map(params![scope_id], |row| {
+        .query_map(params![scan_id], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })
         .map_err(sqlite_error)?
@@ -334,7 +334,7 @@ fn sync_folders(
     Ok(())
 }
 
-fn load_folders(store: &Store, scope_id: i64) -> Result<Vec<StoredFolder>, StoreError> {
+fn load_folders(store: &Store, scan_id: i64) -> Result<Vec<StoredFolder>, StoreError> {
     let conn = store.connection();
     let mut stmt = conn
         .prepare(
@@ -345,7 +345,7 @@ fn load_folders(store: &Store, scope_id: i64) -> Result<Vec<StoredFolder>, Store
         )
         .map_err(sqlite_error)?;
     let folders = stmt
-        .query_map(params![scope_id], |row| {
+        .query_map(params![scan_id], |row| {
             Ok(StoredFolder {
                 id: row.get(0)?,
                 parent_id: row.get(1)?,
@@ -362,7 +362,7 @@ fn load_folders(store: &Store, scope_id: i64) -> Result<Vec<StoredFolder>, Store
 
 fn direct_counts(
     store: &Store,
-    scope_id: i64,
+    scan_id: i64,
     root: &Path,
 ) -> Result<HashMap<String, u32>, StoreError> {
     let conn = store.connection();
@@ -375,7 +375,7 @@ fn direct_counts(
         )
         .map_err(sqlite_error)?;
     let rows = stmt
-        .query_map(params![scope_id], |row| {
+        .query_map(params![scan_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })
         .map_err(sqlite_error)?
@@ -436,27 +436,27 @@ fn folder_location(store: &Store, folder_id: i64) -> Result<(i64, String), Store
     row.ok_or_else(|| StoreError::Sqlite(format!("unknown folder {folder_id}")))
 }
 
-fn scope_root(store: &Store, scope_id: i64) -> Result<PathBuf, StoreError> {
+fn scan_root(store: &Store, scan_id: i64) -> Result<PathBuf, StoreError> {
     let root = store
         .connection()
         .query_row(
             "SELECT root FROM scan WHERE id = ?1",
-            params![scope_id],
+            params![scan_id],
             |row| row.get::<_, String>(0),
         )
         .optional()
         .map_err(sqlite_error)?;
     root.map(PathBuf::from)
-        .ok_or_else(|| StoreError::Sqlite(format!("unknown scope {scope_id}")))
+        .ok_or_else(|| StoreError::Sqlite(format!("unknown scan {scan_id}")))
 }
 
-fn resolved_folders(store: &Store, scope_id: i64) -> Result<HashMap<String, bool>, StoreError> {
+fn resolved_folders(store: &Store, scan_id: i64) -> Result<HashMap<String, bool>, StoreError> {
     let conn = store.connection();
     let mut stmt = conn
         .prepare("SELECT rel_path, resolved FROM folder WHERE scan_id = ?1")
         .map_err(sqlite_error)?;
     let rows = stmt
-        .query_map(params![scope_id], |row| {
+        .query_map(params![scan_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
         })
         .map_err(sqlite_error)?

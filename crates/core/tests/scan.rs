@@ -148,7 +148,7 @@ fn scan_groups_fixture_and_skips_unreadable_and_shortcut() {
     let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
 
     assert!(!outcome.stopped);
-    let groups = store.groups(outcome.scope_id).unwrap();
+    let groups = store.groups(outcome.scan_id).unwrap();
     assert!(has_exact_pair(&groups, "photo.jpg"));
     assert!(has_exact_pair(&groups, "movie.mp4"));
     assert!(has_exact_pair(&groups, "note.txt"));
@@ -177,9 +177,9 @@ fn scan_groups_fixture_and_skips_unreadable_and_shortcut() {
         .members
         .iter()
         .any(|member| member.path.ends_with("outside.jpg"))));
-    assert!(store.progress(outcome.scope_id).unwrap().skipped >= 1);
+    assert!(store.progress(outcome.scan_id).unwrap().skipped >= 1);
     assert!(
-        jpeg_thumbnails(&db, outcome.scope_id).is_empty(),
+        jpeg_thumbnails(&db, outcome.scan_id).is_empty(),
         "a jpeg the browser can show should not get a generated image"
     );
 }
@@ -224,8 +224,8 @@ fn cached_unreadable_file_is_skipped_and_readable_groups_remain() {
     })
     .unwrap();
     assert_eq!(hashed.load(Ordering::SeqCst), 0);
-    assert!(store.progress(outcome.scope_id).unwrap().skipped >= 1);
-    let groups = store.groups(outcome.scope_id).unwrap();
+    assert!(store.progress(outcome.scan_id).unwrap().skipped >= 1);
+    let groups = store.groups(outcome.scan_id).unwrap();
     assert!(has_exact_pair(&groups, "keep-a.txt"));
     assert!(!groups.iter().any(|group| group
         .members
@@ -260,10 +260,10 @@ fn photo_decoded_only_through_sips_gets_a_jpeg_thumbnail() {
     let store = open_store(&db).unwrap();
     let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
     assert!(has_exact_pair(
-        &store.groups(outcome.scope_id).unwrap(),
+        &store.groups(outcome.scan_id).unwrap(),
         "shot-a.tiff"
     ));
-    let thumbs = jpeg_thumbnails(&db, outcome.scope_id);
+    let thumbs = jpeg_thumbnails(&db, outcome.scan_id);
     assert_eq!(thumbs.len(), 2, "one generated image per tiff");
     let generated = image::open(&thumbs[0]).unwrap();
     assert_eq!(generated.width(), 500);
@@ -285,7 +285,7 @@ fn a_crop_is_not_an_exact_group() {
 
     let store = open_store(&dir.path("cache.sqlite")).unwrap();
     let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
-    let groups = store.groups(outcome.scope_id).unwrap();
+    let groups = store.groups(outcome.scan_id).unwrap();
     assert!(
         !groups.iter().any(|group| group
             .members
@@ -325,7 +325,7 @@ fn full_hash_runs_only_after_a_matching_first_block() {
     .unwrap();
     assert_eq!(hashed.load(Ordering::SeqCst), 2);
     assert!(has_exact_pair(
-        &store.groups(outcome.scope_id).unwrap(),
+        &store.groups(outcome.scan_id).unwrap(),
         "a.bin"
     ));
 
@@ -374,15 +374,15 @@ fn unreadable_subdirectory_does_not_fail_list_files_or_run_scan() {
 
     let store = open_store(&dir.path("cache.sqlite")).unwrap();
     let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
-    assert!(store.progress(outcome.scope_id).unwrap().skipped >= 1);
+    assert!(store.progress(outcome.scan_id).unwrap().skipped >= 1);
     assert!(has_exact_pair(
-        &store.groups(outcome.scope_id).unwrap(),
+        &store.groups(outcome.scan_id).unwrap(),
         "keep-a.txt"
     ));
 }
 
-fn jpeg_thumbnails(database: &Path, scope_id: i64) -> Vec<PathBuf> {
-    let dir = database.parent().unwrap().join(scope_id.to_string());
+fn jpeg_thumbnails(database: &Path, scan_id: i64) -> Vec<PathBuf> {
+    let dir = database.parent().unwrap().join(scan_id.to_string());
     let mut thumbs = Vec::new();
     let Ok(entries) = fs::read_dir(&dir) else {
         return thumbs;
@@ -418,7 +418,7 @@ fn stopped_scan_keeps_the_pair_without_waiting_to_thumbnail_it() {
     .unwrap();
     assert!(outcome.stopped);
     assert!(has_exact_pair(
-        &store.groups(outcome.scope_id).unwrap(),
+        &store.groups(outcome.scan_id).unwrap(),
         "a-one.jpg"
     ));
 }
@@ -436,7 +436,7 @@ fn stopped_rescan_does_not_republish_cached_exact_groups() {
     let finished = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
     assert!(!finished.stopped);
     assert!(has_exact_pair(
-        &store.groups(finished.scope_id).unwrap(),
+        &store.groups(finished.scan_id).unwrap(),
         "a-one.jpg"
     ));
 
@@ -449,7 +449,7 @@ fn stopped_rescan_does_not_republish_cached_exact_groups() {
     .unwrap();
     assert!(outcome.stopped);
     assert!(
-        store.groups(outcome.scope_id).unwrap().is_empty(),
+        store.groups(outcome.scan_id).unwrap().is_empty(),
         "a stopped rescan republished exact groups from the hash cache"
     );
 }
@@ -466,7 +466,7 @@ fn stopped_rescan_does_not_relabel_cached_copies_as_name_matches() {
 
     let finished = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
     assert!(has_exact_pair(
-        &store.groups(finished.scope_id).unwrap(),
+        &store.groups(finished.scan_id).unwrap(),
         "photo.jpg"
     ));
 
@@ -479,7 +479,7 @@ fn stopped_rescan_does_not_relabel_cached_copies_as_name_matches() {
     .unwrap();
     assert!(outcome.stopped);
     assert!(
-        store.groups(outcome.scope_id).unwrap().is_empty(),
+        store.groups(outcome.scan_id).unwrap().is_empty(),
         "a stopped rescan published the cached copies as a name group"
     );
 }
@@ -503,7 +503,7 @@ fn stop_keeps_the_pair_already_hashed_and_leaves_every_file_on_disk() {
     })
     .unwrap();
     assert!(outcome.stopped);
-    let groups = store.groups(outcome.scope_id).unwrap();
+    let groups = store.groups(outcome.scan_id).unwrap();
     assert!(has_exact_pair(&groups, "a-one.jpg"));
     for entry in &before {
         assert!(entry.path.exists());
@@ -528,7 +528,7 @@ fn renamed_jpegs_group_by_name_and_skip_other_types() {
     let db = dir.path("cache.sqlite");
     let store = open_store(&db).unwrap();
     let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
-    let groups = store.groups(outcome.scope_id).unwrap();
+    let groups = store.groups(outcome.scan_id).unwrap();
     assert_eq!(groups.len(), 1);
     let names: Vec<_> = groups[0]
         .members
@@ -543,7 +543,7 @@ fn renamed_jpegs_group_by_name_and_skip_other_types() {
             "photo-1.jpg".to_string(),
         ]
     );
-    let folders = folder_tree(&store, outcome.scope_id).unwrap();
+    let folders = folder_tree(&store, outcome.scan_id).unwrap();
     let root_id = folders.iter().find(|folder| folder.parent_id.is_none()).unwrap().id;
     let group_id = groups_for_folder(&store, root_id).unwrap()[0].group_id;
     let detail = group_detail(&store, group_id).unwrap();

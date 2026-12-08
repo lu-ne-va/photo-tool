@@ -82,7 +82,7 @@ fn missing_model_still_writes_exact_and_name_groups() {
     let reason = outcome.lookalike_unavailable.expect("scan says why");
     assert!(reason.contains(MODEL_ENV), "{reason}");
 
-    let groups = store.groups(outcome.scope_id).unwrap();
+    let groups = store.groups(outcome.scan_id).unwrap();
     assert_eq!(groups.len(), 2, "{groups:?}");
     let kinds = |name: &str| -> Vec<MemberKind> {
         groups
@@ -100,7 +100,7 @@ fn missing_model_still_writes_exact_and_name_groups() {
         .iter()
         .flat_map(|group| &group.members)
         .all(|member| !member.path.ends_with("dusk.jpg")));
-    assert_eq!(store.progress(outcome.scope_id).unwrap().skipped, 0);
+    assert_eq!(store.progress(outcome.scan_id).unwrap().skipped, 0);
 }
 
 #[test]
@@ -135,7 +135,7 @@ fn missing_model_still_joins_photos_with_cached_embeddings() {
         outcome.lookalike_unavailable.is_none(),
         "every photo was cached"
     );
-    let groups = store.groups(outcome.scope_id).unwrap();
+    let groups = store.groups(outcome.scan_id).unwrap();
     assert_eq!(groups.len(), 1, "{groups:?}");
     assert!(groups[0]
         .members

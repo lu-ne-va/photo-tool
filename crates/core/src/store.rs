@@ -532,10 +532,7 @@ impl Store {
         Ok(())
     }
 
-    /// Stores this scan's groups for the canonical root.
-    /// A finished scan replaces that scope's groups. A stopped scan stores the
-    /// partial groups assembled from the files hashed so far.
-    /// Resolved flags from the previous scan are cleared.
+    /// Persists one finished (or stopped) scan as its own result set.
     pub(crate) fn write_scan(
         &self,
         root: &Path,
@@ -543,15 +540,18 @@ impl Store {
         progress: Progress,
         stopped: bool,
     ) -> Result<(i64, Vec<(i64, PathBuf)>), StoreError> {
-        let scope_id = self.scope_id(root)?;
+        let root = canonical_root(root)?;
         self.conn
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(sqlite_error)?;
-        let written = self.replace_scope_groups(scope_id, groups, progress, stopped);
+        let written = self.insert_finished_scan(&root, groups, progress, stopped);
         match written {
-            Ok(members) => {
+            Ok((scan_id, members)) => {
                 self.conn.execute_batch("COMMIT").map_err(sqlite_error)?;
-                Ok((scope_id, members))
+                if !stopped {
+                    prune_saved_scans(self)?;
+                }
+                Ok((scan_id, members))
             }
             Err(err) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
@@ -571,52 +571,42 @@ impl Store {
             .map_err(sqlite_error)
     }
 
-    fn replace_scope_groups(
+    fn insert_finished_scan(
         &self,
-        scan_id: i64,
+        root: &Path,
         groups: &[Group],
         progress: Progress,
         stopped: bool,
-    ) -> Result<Vec<(i64, PathBuf)>, StoreError> {
+    ) -> Result<(i64, Vec<(i64, PathBuf)>), StoreError> {
         self.conn
             .execute(
-                "DELETE FROM group_member
-                 WHERE group_id IN (SELECT id FROM duplicate_group WHERE scan_id = ?1)",
-                params![scan_id],
-            )
-            .map_err(sqlite_error)?;
-        self.conn
-            .execute(
-                "DELETE FROM duplicate_group WHERE scan_id = ?1",
-                params![scan_id],
-            )
-            .map_err(sqlite_error)?;
-        self.conn
-            .execute(
-                "UPDATE folder SET resolved = 0 WHERE scan_id = ?1",
-                params![scan_id],
-            )
-            .map_err(sqlite_error)?;
-        self.conn
-            .execute(
-                "UPDATE scan
-                 SET stopped = ?1, files_seen = ?2, files_hashed = ?3,
-                     photos_compared = ?4, photos_matched = ?5, skipped = ?6,
-                     finished_at_ms = ?7
-                 WHERE id = ?8",
+                "INSERT INTO scan
+                    (root, folder_name, finished_at_ms, stopped,
+                     files_seen, files_hashed, photos_compared, photos_matched, skipped)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
+                    path_text(root),
+                    folder_name_from_root(root),
+                    now_ms(),
                     i64::from(stopped),
                     sql_u64(progress.files_seen)?,
                     sql_u64(progress.files_hashed)?,
                     sql_u64(progress.photos_compared)?,
                     sql_u64(progress.photos_matched)?,
                     sql_u64(progress.skipped)?,
-                    now_ms(),
-                    scan_id,
                 ],
             )
             .map_err(sqlite_error)?;
+        let scan_id = self.conn.last_insert_rowid();
+        let members = self.insert_scan_groups(scan_id, groups)?;
+        Ok((scan_id, members))
+    }
 
+    fn insert_scan_groups(
+        &self,
+        scan_id: i64,
+        groups: &[Group],
+    ) -> Result<Vec<(i64, PathBuf)>, StoreError> {
         let mut members = Vec::new();
         for (position, group) in groups.iter().enumerate() {
             self.conn

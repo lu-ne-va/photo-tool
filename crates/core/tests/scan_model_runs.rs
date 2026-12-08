@@ -101,7 +101,7 @@ fn scan_groups(root: &Path, db: &Path) -> (Vec<Group>, u64) {
     let outcome = run_scan(&store, root, &AtomicBool::new(false), |_| {}).unwrap();
     let runs = model_runs() - before;
     assert!(!outcome.stopped);
-    (store.groups(outcome.scope_id).unwrap(), runs)
+    (store.groups(outcome.scan_id).unwrap(), runs)
 }
 
 #[test]

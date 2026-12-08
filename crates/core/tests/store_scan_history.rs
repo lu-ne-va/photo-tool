@@ -1,8 +1,8 @@
-use core::{list_saved_scans, open_store, prune_saved_scans, MemberKind};
+use core::{list_saved_scans, open_store, prune_saved_scans, run_scan, MemberKind};
 use rusqlite::params;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TempDb {
@@ -171,6 +171,46 @@ fn open_store_migrates_scope_groups_into_scan_history() {
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].members.len(), 1);
     assert_eq!(groups[0].members[0].kind, MemberKind::Exact);
+}
+
+#[test]
+fn second_successful_write_keeps_first_scan_groups() {
+    let db = TempDb::new();
+    let root = db.dir.join("photos");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.jpg"), b"same").unwrap();
+    fs::write(root.join("b.jpg"), b"same").unwrap();
+    let store = open_store(&db.path()).unwrap();
+
+    let first = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    assert!(!first.stopped);
+    let second = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    assert!(!second.stopped);
+    assert_ne!(first.scan_id, second.scan_id);
+
+    assert!(!store.groups(first.scan_id).unwrap().is_empty());
+    assert!(!store.groups(second.scan_id).unwrap().is_empty());
+}
+
+#[test]
+fn stopped_scan_is_not_listed_but_has_scan_id() {
+    let db = TempDb::new();
+    let root = db.dir.join("photos");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.jpg"), b"x").unwrap();
+    fs::write(root.join("b.jpg"), vec![0u8; 2_000_000]).unwrap();
+    let store = open_store(&db.path()).unwrap();
+    let stop = AtomicBool::new(false);
+    let outcome = run_scan(&store, &root, &stop, |progress| {
+        if progress.files_seen >= 1 {
+            stop.store(true, Ordering::SeqCst);
+        }
+    })
+    .unwrap();
+    assert!(outcome.stopped);
+    let listed = list_saved_scans(&store).unwrap();
+    assert!(listed.iter().all(|s| s.id != outcome.scan_id));
+    store.progress(outcome.scan_id).unwrap();
 }
 
 #[test]

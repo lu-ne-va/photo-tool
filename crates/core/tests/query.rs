@@ -42,7 +42,7 @@ struct Library {
     store: Store,
     _dir: TempDir,
     db: PathBuf,
-    scope_id: i64,
+    scan_id: i64,
     january_id: i64,
     backup_id: i64,
     group_id: i64,
@@ -86,8 +86,8 @@ fn library(label: &str) -> Library {
     let store = open_store(&db).unwrap();
     let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
     assert!(!outcome.stopped);
-    let scope_id = outcome.scope_id;
-    let nodes = folder_tree(&store, scope_id).unwrap();
+    let scan_id = outcome.scan_id;
+    let nodes = folder_tree(&store, scan_id).unwrap();
     let january_id = id_named(&nodes, "january");
     let backup_id = id_named(&nodes, "backup");
     let rows = groups_for_folder(&store, january_id).unwrap();
@@ -99,7 +99,7 @@ fn library(label: &str) -> Library {
         store,
         _dir: dir,
         db,
-        scope_id,
+        scan_id,
         january_id,
         backup_id,
         group_id,
@@ -126,7 +126,7 @@ fn tag(nodes: &[FolderNode], name: &str) -> Option<FolderTag> {
 #[test]
 fn counters_are_groups_in_the_folder_and_clear_covers_the_subtree() {
     let lib = library("counters");
-    let nodes = folder_tree(&lib.store, lib.scope_id).unwrap();
+    let nodes = folder_tree(&lib.store, lib.scan_id).unwrap();
     assert_eq!(count(&nodes, "january"), 1);
     assert_eq!(count(&nodes, "2019"), 0);
     assert_eq!(tag(&nodes, "february"), Some(FolderTag::Clear));
@@ -138,10 +138,10 @@ fn resolved_stays_when_duplicates_remain() {
     let lib = library("resolved");
     lib.store.set_resolved(lib.backup_id, true).unwrap();
     assert_eq!(
-        tag(&folder_tree(&lib.store, lib.scope_id).unwrap(), "backup"),
+        tag(&folder_tree(&lib.store, lib.scan_id).unwrap(), "backup"),
         Some(FolderTag::Resolved)
     );
-    assert!(count(&folder_tree(&lib.store, lib.scope_id).unwrap(), "backup") >= 1);
+    assert!(count(&folder_tree(&lib.store, lib.scan_id).unwrap(), "backup") >= 1);
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn resolved_does_not_carry_to_the_next_scan() {
     )
     .unwrap();
     assert!(!outcome.stopped);
-    let nodes = folder_tree(&lib.store, outcome.scope_id).unwrap();
+    let nodes = folder_tree(&lib.store, outcome.scan_id).unwrap();
     assert_eq!(tag(&nodes, "backup"), None);
     let detail = group_detail(
         &lib.store,

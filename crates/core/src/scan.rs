@@ -28,7 +28,7 @@ pub struct Progress {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanOutcome {
-    pub scope_id: i64,
+    pub scan_id: i64,
     pub stopped: bool,
     /// Why new photos could not be embedded. Exact and name groups are still
     /// written, and photos with cached embeddings still join as lookalikes.
@@ -124,12 +124,12 @@ pub fn run_scan(
     stopped |= matched.stopped;
     groups = matched.groups;
 
-    let (scope_id, members) = store.write_scan(&root, &groups, progress, stopped)?;
+    let (scan_id, members) = store.write_scan(&root, &groups, progress, stopped)?;
     if !stopped {
-        write_thumbnails(store, scope_id, &members)?;
+        write_thumbnails(store, scan_id, &members)?;
     }
     Ok(ScanOutcome {
-        scope_id,
+        scan_id,
         stopped,
         lookalike_unavailable,
     })
@@ -461,10 +461,10 @@ fn decode_error(path: &Path, message: String) -> ScanError {
 
 fn write_thumbnails(
     store: &Store,
-    scope_id: i64,
+    scan_id: i64,
     members: &[(i64, PathBuf)],
 ) -> Result<(), ScanError> {
-    let dir = thumbnail_dir(store.database_path(), scope_id);
+    let dir = thumbnail_dir(store.database_path(), scan_id);
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|err| ScanError::Io {
             path: dir.clone(),
@@ -475,14 +475,14 @@ fn write_thumbnails(
         if browser_shows_image(path) || !is_photo(path) {
             continue;
         }
-        let _ = ensure_thumbnail(store.database_path(), scope_id, *file_id, path);
+        let _ = ensure_thumbnail(store.database_path(), scan_id, *file_id, path);
     }
     Ok(())
 }
 
 pub fn ensure_thumbnail(
     database: &Path,
-    scope_id: i64,
+    scan_id: i64,
     member_id: i64,
     source: &Path,
 ) -> Result<PathBuf, ScanError> {
@@ -495,7 +495,7 @@ pub fn ensure_thumbnail(
             message: "photo is missing".to_string(),
         });
     }
-    let dest = thumbnail_dir(database, scope_id).join(format!("{member_id}.jpg"));
+    let dest = thumbnail_dir(database, scan_id).join(format!("{member_id}.jpg"));
     if dest.is_file() {
         return Ok(dest);
     }
@@ -534,12 +534,12 @@ fn generated_preview(image: DynamicImage) -> DynamicImage {
     )
 }
 
-fn thumbnail_dir(database: &Path, scope_id: i64) -> PathBuf {
+fn thumbnail_dir(database: &Path, scan_id: i64) -> PathBuf {
     let parent = match database.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    parent.join(scope_id.to_string())
+    parent.join(scan_id.to_string())
 }
 
 impl From<WalkError> for ScanError {
