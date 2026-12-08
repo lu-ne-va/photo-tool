@@ -49,11 +49,55 @@ fn other_color() -> core::ColorSignature {
 fn synthetic(path: &Path) -> PhotoFeatures {
     PhotoFeatures {
         embedding: Embedding(vec![0.0, 1.0, -1.0, 0.5, 0.25]),
+        orientations: vec![
+            Embedding(vec![1.0, 0.0, 0.0, 0.0, 0.0]),
+            Embedding(vec![0.0, 0.0, 1.0, 0.0, 0.0]),
+        ],
+        crops: vec![Embedding(vec![0.5, 0.5, 0.5, 0.5, 0.0])],
         color: mixed_color(),
         width: 640,
         height: 480,
         path: path.to_path_buf(),
     }
+}
+
+fn vectors(embeddings: &[Embedding]) -> Vec<Vec<f32>> {
+    embeddings
+        .iter()
+        .map(|embedding| embedding.0.clone())
+        .collect()
+}
+
+#[test]
+fn row_from_before_orientations_were_cached_is_a_miss() {
+    let db = TempDb::new();
+    fs::create_dir_all(db.path().parent().unwrap()).unwrap();
+    let output = std::process::Command::new("/usr/bin/sqlite3")
+        .arg(db.path())
+        .arg(
+            "CREATE TABLE photo_embedding (
+                path TEXT, size INTEGER, modified_ms INTEGER,
+                embedding BLOB, color BLOB, width INTEGER, height INTEGER,
+                PRIMARY KEY (path, size, modified_ms)
+            );
+            INSERT INTO photo_embedding VALUES
+                ('/photos/old.jpg', 10, 1000, x'0000803f', x'00', 640, 480);",
+        )
+        .output()
+        .expect("sqlite3");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let key = Path::new("/photos/old.jpg");
+    let store = open_store(&db.path()).unwrap();
+    assert!(store.cached_embedding(key, 10, 1000).is_none());
+    store
+        .save_embedding(key, 10, 1000, &synthetic(key))
+        .unwrap();
+    assert!(store.cached_embedding(key, 10, 1000).is_some());
 }
 
 #[test]
@@ -76,6 +120,8 @@ fn embedding_cache_round_trips_features_and_uses_cache_key_path() {
     let loaded = store.cached_embedding(key, 10, 1000).expect("saved row");
     assert_eq!(loaded.path, key);
     assert_eq!(loaded.embedding.0, saved.embedding.0);
+    assert_eq!(vectors(&loaded.orientations), vectors(&saved.orientations));
+    assert_eq!(vectors(&loaded.crops), vectors(&saved.crops));
     assert_eq!(loaded.width, 640);
     assert_eq!(loaded.height, 480);
     assert_eq!(color_percent(&loaded.color, &saved.color), 100);

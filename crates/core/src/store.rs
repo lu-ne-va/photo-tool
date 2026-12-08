@@ -51,6 +51,8 @@ pub fn open_store(path: &Path) -> Result<Store, StoreError> {
             size INTEGER,
             modified_ms INTEGER,
             embedding BLOB,
+            orientations BLOB,
+            crops BLOB,
             color BLOB,
             width INTEGER,
             height INTEGER,
@@ -97,7 +99,14 @@ pub fn open_store(path: &Path) -> Result<Store, StoreError> {
         );",
     )
     .map_err(sqlite_error)?;
-    ensure_checked_column(&conn)?;
+    ensure_column(
+        &conn,
+        "group_member",
+        "checked",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(&conn, "photo_embedding", "orientations", "BLOB")?;
+    ensure_column(&conn, "photo_embedding", "crops", "BLOB")?;
 
     Ok(Store {
         conn,
@@ -150,19 +159,32 @@ impl Store {
         modified_ms: i64,
     ) -> Option<PhotoFeatures> {
         let size = i64::try_from(size).ok()?;
-        let (embedding, color, width, height): (Vec<u8>, Vec<u8>, i64, i64) = self
+        type Row = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, Vec<u8>, i64, i64);
+        let (embedding, orientations, crops, color, width, height): Row = self
             .conn
             .query_row(
-                "SELECT embedding, color, width, height FROM photo_embedding
+                "SELECT embedding, orientations, crops, color, width, height
+                 FROM photo_embedding
                  WHERE path = ?1 AND size = ?2 AND modified_ms = ?3",
                 params![path_text(path), size, modified_ms],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
             )
             .optional()
             .ok()
             .flatten()?;
         Some(PhotoFeatures {
             embedding: embedding_from_bytes(&embedding)?,
+            orientations: embeddings_from_bytes(&orientations?)?,
+            crops: embeddings_from_bytes(&crops?)?,
             color: ColorSignature::from_bytes(&color)?,
             width: u32::try_from(width).ok()?,
             height: u32::try_from(height).ok()?,
@@ -183,13 +205,16 @@ impl Store {
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO photo_embedding
-                    (path, size, modified_ms, embedding, color, width, height)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    (path, size, modified_ms, embedding, orientations, crops,
+                     color, width, height)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     path_text(path),
                     size,
                     modified_ms,
                     embedding_bytes(&features.embedding),
+                    embeddings_bytes(&features.orientations)?,
+                    embeddings_bytes(&features.crops)?,
                     features.color.to_bytes(),
                     i64::from(features.width),
                     i64::from(features.height),
@@ -514,6 +539,44 @@ fn embedding_from_bytes(bytes: &[u8]) -> Option<Embedding> {
     Some(Embedding(values))
 }
 
+/// Little-endian vector count and per-vector length, then the vectors back to back.
+fn embeddings_bytes(embeddings: &[Embedding]) -> Result<Vec<u8>, StoreError> {
+    let length = embeddings.first().map_or(0, |embedding| embedding.0.len());
+    if embeddings
+        .iter()
+        .any(|embedding| embedding.0.len() != length)
+    {
+        return Err(StoreError::Sqlite(
+            "vectors in one blob must share a length".to_string(),
+        ));
+    }
+    let too_many = || StoreError::Sqlite("too many embedding values".to_string());
+    let count = u32::try_from(embeddings.len()).map_err(|_| too_many())?;
+    let length_u32 = u32::try_from(length).map_err(|_| too_many())?;
+    let mut bytes = Vec::with_capacity(8 + embeddings.len() * length * 4);
+    bytes.extend_from_slice(&count.to_le_bytes());
+    bytes.extend_from_slice(&length_u32.to_le_bytes());
+    for embedding in embeddings {
+        bytes.extend_from_slice(&embedding_bytes(embedding));
+    }
+    Ok(bytes)
+}
+
+fn embeddings_from_bytes(bytes: &[u8]) -> Option<Vec<Embedding>> {
+    let count = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+    let length = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+    let rest = bytes.get(8..)?;
+    if rest.len() != count.checked_mul(length)?.checked_mul(4)? {
+        return None;
+    }
+    if length == 0 {
+        return Some(vec![Embedding(Vec::new()); count]);
+    }
+    rest.chunks_exact(length * 4)
+        .map(embedding_from_bytes)
+        .collect()
+}
+
 fn canonical_root(root: &Path) -> Result<PathBuf, StoreError> {
     fs::canonicalize(root).map_err(|err| StoreError::Io {
         path: root.to_path_buf(),
@@ -551,20 +614,25 @@ fn sqlite_error(err: rusqlite::Error) -> StoreError {
     StoreError::Sqlite(err.to_string())
 }
 
-fn ensure_checked_column(conn: &Connection) -> Result<(), StoreError> {
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> Result<(), StoreError> {
     let mut stmt = conn
-        .prepare("PRAGMA table_info(group_member)")
+        .prepare(&format!("PRAGMA table_info({table})"))
         .map_err(sqlite_error)?;
     let names = stmt
         .query_map([], |row| row.get::<_, String>(1))
         .map_err(sqlite_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sqlite_error)?;
-    if names.iter().any(|name| name == "checked") {
+    if names.iter().any(|name| name == column) {
         return Ok(());
     }
     conn.execute(
-        "ALTER TABLE group_member ADD COLUMN checked INTEGER NOT NULL DEFAULT 0",
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {declaration}"),
         [],
     )
     .map_err(sqlite_error)?;

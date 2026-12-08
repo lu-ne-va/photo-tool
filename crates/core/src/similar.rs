@@ -95,13 +95,19 @@ const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 #[derive(Clone, Debug)]
 pub struct Embedding(pub Vec<f32>);
 
+/// Everything `lookalike_score` needs, computed from one decode so scoring
+/// never touches the file or the model again.
 #[derive(Clone, Debug)]
 pub struct PhotoFeatures {
     pub embedding: Embedding,
+    /// The whole frame turned 90°, 180°, 270°, then mirrored.
+    pub orientations: Vec<Embedding>,
+    /// Center half, then the four quadrants. Tried when a much smaller photo
+    /// is scored against this one.
+    pub crops: Vec<Embedding>,
     pub color: ColorSignature,
     pub width: u32,
     pub height: u32,
-    /// Source path. Orientation and crop search re-decode this file.
     pub path: PathBuf,
 }
 
@@ -109,6 +115,13 @@ pub struct PhotoFeatures {
 pub enum SimilarError {
     Io { path: PathBuf, message: String },
     Model(String),
+}
+
+static MODEL_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// Images this process has run through the model.
+pub fn model_runs() -> u64 {
+    MODEL_RUNS.load(Ordering::SeqCst)
 }
 
 pub fn decode_photo(path: &Path) -> Result<DynamicImage, SimilarError> {
@@ -130,6 +143,7 @@ pub fn embed_image(img: &DynamicImage) -> Result<Embedding, SimilarError> {
         .session
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    MODEL_RUNS.fetch_add(1, Ordering::SeqCst);
     let outputs = session
         .run(ort::inputs!["input" => input])
         .map_err(|err| SimilarError::Model(err.to_string()))?;
@@ -163,12 +177,34 @@ pub fn structure_percent(left: &Embedding, right: &Embedding) -> u8 {
     (cosine.clamp(0.0, 1.0) * 100.0) as u8
 }
 
+/// Decodes once and runs the model on the frame, its orientations and its
+/// crops.
 pub fn photo_features(path: &Path) -> Result<PhotoFeatures, SimilarError> {
     let img = decode_photo(path)?;
     let embedding = embed_image(&img)?;
+    let square = img.resize_exact(
+        INPUT_SIZE,
+        INPUT_SIZE,
+        image::imageops::FilterType::Triangle,
+    );
+    let orientations = [
+        square.rotate90(),
+        square.rotate180(),
+        square.rotate270(),
+        square.fliph(),
+    ]
+    .iter()
+    .map(embed_image)
+    .collect::<Result<Vec<_>, _>>()?;
+    let crops = reference_crops(&img)
+        .iter()
+        .map(embed_image)
+        .collect::<Result<Vec<_>, _>>()?;
     let color = color_signature(&img);
     Ok(PhotoFeatures {
         embedding,
+        orientations,
+        crops,
         color,
         width: img.width(),
         height: img.height(),
@@ -178,41 +214,24 @@ pub fn photo_features(path: &Path) -> Result<PhotoFeatures, SimilarError> {
 
 /// Best structure percent of the candidate against the reference.
 ///
-/// Tries the stored embedding plus 90/180/270 and a horizontal flip of the
-/// candidate. When the candidate has fewer than 70% of the reference's
-/// pixels, also embeds the reference center-half and four quadrants.
+/// Tries the candidate's frame and orientations against the reference frame.
+/// When the candidate has fewer than 70% of the reference's pixels, also tries
+/// them against the reference crops.
 pub fn lookalike_score(candidate: &PhotoFeatures, reference: &PhotoFeatures) -> u8 {
-    let mut best = structure_percent(&candidate.embedding, &reference.embedding);
-    let mut oriented = Vec::new();
-    if let Ok(image) = decode_photo(&candidate.path) {
-        for variant in [
-            image.rotate90(),
-            image.rotate180(),
-            image.rotate270(),
-            image.fliph(),
-        ] {
-            if let Ok(embedding) = embed_image(&variant) {
-                best = best.max(structure_percent(&embedding, &reference.embedding));
-                oriented.push(embedding);
-            }
-        }
-    }
+    let views = || std::iter::once(&candidate.embedding).chain(&candidate.orientations);
+    let mut best = views()
+        .map(|view| structure_percent(view, &reference.embedding))
+        .max()
+        .unwrap_or(0);
 
     let candidate_pixels = u64::from(candidate.width) * u64::from(candidate.height);
     let reference_pixels = u64::from(reference.width) * u64::from(reference.height);
     if reference_pixels == 0 || candidate_pixels * 100 >= reference_pixels * 70 {
         return best;
     }
-    let Ok(reference_image) = decode_photo(&reference.path) else {
-        return best;
-    };
-    for crop in reference_crops(&reference_image) {
-        let Ok(embedding) = embed_image(&crop) else {
-            continue;
-        };
-        best = best.max(structure_percent(&candidate.embedding, &embedding));
-        for variant in &oriented {
-            best = best.max(structure_percent(variant, &embedding));
+    for crop in &reference.crops {
+        for view in views() {
+            best = best.max(structure_percent(view, crop));
         }
     }
     best
