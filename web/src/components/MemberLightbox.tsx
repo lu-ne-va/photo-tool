@@ -44,7 +44,7 @@ export function MemberLightbox({ members, openMemberId, onOpenMemberId, onToggle
   const failed = failedId === member.id
 
   return (
-    <Dialog open onOpenChange={(nextOpen) => { if (!nextOpen) onClose() }}>
+    <Dialog modal={false} open onOpenChange={(nextOpen) => { if (!nextOpen) onClose() }}>
       <DialogContent layout="fullscreen" onClick={onClose}>
         <div className="relative flex min-h-0 flex-1 items-center justify-center">
           <Button
