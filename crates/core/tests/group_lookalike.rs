@@ -50,10 +50,11 @@ fn each_pair_is_scored_once_even_as_photos_join() {
 
     let pending = photos.len();
     let hosts = 2;
-    let once = pending * (pending - 1) / 2 + pending * hosts;
+    let members: usize = groups.iter().map(|group| group.members.len()).sum();
+    let once = pending * (pending - 1) / 2 + pending * hosts + members;
     assert!(
         calls.load(Ordering::SeqCst) <= once,
-        "{} score calls for {once} pairs",
+        "{} score calls for {once} pairs and final percents",
         calls.load(Ordering::SeqCst)
     );
     assert_eq!(groups.len(), 10);
@@ -254,7 +255,7 @@ fn larger_similar_reclaims_every_smaller_exact_copy() {
         size: 5000,
     }];
     let score = |c: &Path, r: &Path| {
-        if c.ends_with("a.jpg") && r.ends_with("huge.jpg") {
+        if (c.ends_with("a.jpg") || c.ends_with("b.jpg")) && r.ends_with("huge.jpg") {
             Some((90, 50))
         } else {
             None
@@ -265,12 +266,82 @@ fn larger_similar_reclaims_every_smaller_exact_copy() {
     assert_eq!(groups[0].largest_path, PathBuf::from("huge.jpg"));
     assert_eq!(groups[0].reclaimable_bytes, 2000);
     assert_eq!(
-        groups[0]
-            .members
-            .iter()
-            .filter(|member| member.kind == MemberKind::Exact)
-            .count(),
-        2
+        percents(&groups[0]),
+        vec![
+            ("a.jpg".to_string(), MemberKind::Similar, 90),
+            ("b.jpg".to_string(), MemberKind::Similar, 90),
+            ("huge.jpg".to_string(), MemberKind::Similar, 100),
+        ],
+        "exact copies are not identical to the larger similar keeper"
+    );
+}
+
+fn percents(group: &core::Group) -> Vec<(String, MemberKind, u8)> {
+    group
+        .members
+        .iter()
+        .map(|member| {
+            (
+                member.path.to_string_lossy().into_owned(),
+                member.kind,
+                member.percent,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn pair_percents_move_to_a_larger_photo_that_joins_later() {
+    let photos = vec![
+        photo("p.jpg", 500),
+        photo("q.jpg", 400),
+        photo("big.jpg", 900),
+    ];
+    let score =
+        |c: &Path, r: &Path| match (c.to_string_lossy().as_ref(), r.to_string_lossy().as_ref()) {
+            ("q.jpg", "p.jpg") => Some((95, 60)),
+            ("p.jpg", "big.jpg") => Some((85, 60)),
+            ("q.jpg", "big.jpg") => Some((70, 60)),
+            _ => None,
+        };
+    let groups = with_lookalike_matches(vec![], &photos, score);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].largest_path, PathBuf::from("big.jpg"));
+    assert_eq!(
+        percents(&groups[0]),
+        vec![
+            ("big.jpg".to_string(), MemberKind::Similar, 100),
+            ("p.jpg".to_string(), MemberKind::Similar, 85),
+            ("q.jpg".to_string(), MemberKind::Similar, 70),
+        ]
+    );
+}
+
+#[test]
+fn exact_rows_stay_at_100_while_an_exact_copy_is_largest() {
+    let exact = groups_from_exact(vec![ExactGroup {
+        hash: ContentHash("same".to_string()),
+        size: 1000,
+        paths: vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")],
+    }]);
+    let photos = vec![photo("mid.jpg", 600), photo("small.jpg", 300)];
+    let score =
+        |c: &Path, r: &Path| match (c.to_string_lossy().as_ref(), r.to_string_lossy().as_ref()) {
+            ("mid.jpg", "a.jpg") => Some((80, 60)),
+            ("small.jpg", "mid.jpg") => Some((99, 60)),
+            ("small.jpg", "a.jpg") => Some((76, 60)),
+            _ => None,
+        };
+    let groups = with_lookalike_matches(exact, &photos, score);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        percents(&groups[0]),
+        vec![
+            ("a.jpg".to_string(), MemberKind::Exact, 100),
+            ("b.jpg".to_string(), MemberKind::Exact, 100),
+            ("mid.jpg".to_string(), MemberKind::Similar, 80),
+            ("small.jpg".to_string(), MemberKind::Similar, 76),
+        ]
     );
 }
 

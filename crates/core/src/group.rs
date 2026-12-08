@@ -255,7 +255,8 @@ pub fn with_lookalike_matches(
 ///
 /// Joining is greedy over those scores: the best join to an existing group
 /// first, else the best new pair, until nothing joins. A group is joined
-/// through its largest file, which changes when a larger photo joins.
+/// through its largest file, which changes when a larger photo joins, so
+/// percents are scored again against each group's final largest file.
 pub fn with_lookalike_matches_until(
     groups: Vec<Group>,
     photos: &[LookalikePhoto],
@@ -289,6 +290,9 @@ pub fn with_lookalike_matches_until(
     let rows = score_rows(&pending, &hosts, &score, stop, &mut on_compared);
     let stopped = rows.len() < pending.len();
     join_greedily(&mut groups, &pending, rows);
+    for group in &mut groups {
+        rescore_against_largest(group, &score);
+    }
 
     let mut groups: Vec<Group> = groups
         .into_iter()
@@ -480,6 +484,45 @@ fn join_greedily(groups: &mut Vec<Group>, pending: &[LookalikePhoto], rows: Vec<
             continue;
         }
         break;
+    }
+}
+
+/// Percents are against the group's final largest file, which shows 100 when
+/// it is a similar photo. Exact rows keep 100 while the largest file is one of
+/// their byte-identical copies; under a larger similar photo they are no longer
+/// identical to it, so they become similar rows with their own score.
+fn rescore_against_largest(group: &mut Group, score: &impl Fn(&Path, &Path) -> Option<(u8, u8)>) {
+    if !group
+        .members
+        .iter()
+        .any(|member| member.kind == MemberKind::Similar)
+    {
+        return;
+    }
+    let largest = group.largest_path.clone();
+    let largest_is_similar = group
+        .members
+        .iter()
+        .any(|member| member.path == largest && member.kind == MemberKind::Similar);
+    for member in &mut group.members {
+        if member.path == largest {
+            if member.kind == MemberKind::Similar {
+                member.percent = 100;
+            }
+            continue;
+        }
+        let rescore = match member.kind {
+            MemberKind::Similar => true,
+            MemberKind::Exact => largest_is_similar,
+            MemberKind::Name => false,
+        };
+        if !rescore {
+            continue;
+        }
+        if let Some((structure, _color)) = score(&member.path, &largest) {
+            member.percent = structure;
+            member.kind = MemberKind::Similar;
+        }
     }
 }
 
