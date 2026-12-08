@@ -18,13 +18,23 @@ const members: Member[] = [
   { id: 4, relativePath: "raw/photo.heic", size: 3100000, percent: 92, kind: "similar", checked: false, resolved: false, bar: null, contentCreated: null },
 ]
 
-function Harness({ initialId = 1, onToggle = () => {}, onClose }: { initialId?: number, onToggle?: (memberId: number, checked: boolean) => void, onClose?: () => void }) {
+function Harness({
+  initialId = 1,
+  onToggle = () => {},
+  onClose,
+}: {
+  initialId?: number
+  onToggle?: (memberId: number, checked: boolean) => void
+  onClose?: () => void
+}) {
+  const [openMemberId, setOpenMemberId] = useState(initialId)
   const [open, setOpen] = useState(true)
   if (!open) return <p>closed</p>
   return (
     <MemberLightbox
       members={members}
-      openMemberId={initialId}
+      openMemberId={openMemberId}
+      onOpenMemberId={setOpenMemberId}
       onToggle={onToggle}
       onClose={() => {
         onClose?.()
@@ -109,4 +119,69 @@ test("the close button closes the dialog", async () => {
   await user.click(screen.getByRole("button", { name: "Close" }))
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
   expect(screen.getByText("closed")).toBeInTheDocument()
+})
+
+test("arrows and arrow keys move through the group and stop at the ends", async () => {
+  const user = userEvent.setup()
+  render(<Harness />)
+  expect(screen.getByRole("button", { name: "Previous copy" })).toBeDisabled()
+  screen.getByRole("button", { name: "Close" }).focus()
+  await user.keyboard("{ArrowLeft}")
+  expect(screen.getByText("1 of 4")).toBeInTheDocument()
+  await user.click(screen.getByRole("button", { name: "Next copy" }))
+  expect(screen.getByText("2 of 4")).toBeInTheDocument()
+  expect(screen.getByText("backup/photo.jpg")).toBeInTheDocument()
+  screen.getByRole("button", { name: "Close" }).focus()
+  await user.keyboard("{ArrowRight}")
+  expect(screen.getByText("3 of 4")).toBeInTheDocument()
+  expect(screen.getByText("clips/movie.mp4")).toBeInTheDocument()
+})
+
+test("the last copy disables next", async () => {
+  const user = userEvent.setup()
+  render(<Harness initialId={4} />)
+  expect(screen.getByRole("button", { name: "Next copy" })).toBeDisabled()
+  screen.getByRole("button", { name: "Close" }).focus()
+  await user.keyboard("{ArrowRight}")
+  expect(screen.getByText("4 of 4")).toBeInTheDocument()
+  await user.click(screen.getByRole("button", { name: "Previous copy" }))
+  expect(screen.getByText("3 of 4")).toBeInTheDocument()
+})
+
+test("the picture, the facts, and the checkbox stay open, and the dark panel closes", async () => {
+  const user = userEvent.setup()
+  render(<Harness />)
+  const dialog = screen.getByRole("dialog")
+  fireEvent.click(dialog.querySelector("img")!)
+  expect(screen.getByRole("dialog")).toBeInTheDocument()
+  fireEvent.click(screen.getByText("4.2 MB · 100% · exact"))
+  expect(screen.getByRole("dialog")).toBeInTheDocument()
+  await user.click(screen.getByRole("checkbox", { name: "2019/january/photo.jpg" }))
+  expect(screen.getByRole("dialog")).toBeInTheDocument()
+  fireEvent.click(document.querySelector('[data-slot="dialog-content"]')!)
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+})
+
+test("a failed picture stays open when its message is clicked", () => {
+  render(<Harness initialId={4} />)
+  fireEvent.error(screen.getByRole("dialog").querySelector("img")!)
+  fireEvent.click(screen.getByText("Preview unavailable"))
+  expect(screen.getByRole("dialog")).toBeInTheDocument()
+  expect(screen.getByText("Generated")).toBeInTheDocument()
+})
+
+test("an arrow click moves without closing", async () => {
+  const user = userEvent.setup()
+  render(<Harness />)
+  await user.click(screen.getByRole("button", { name: "Next copy" }))
+  expect(screen.getByRole("dialog")).toBeInTheDocument()
+  expect(screen.getByText("2 of 4")).toBeInTheDocument()
+})
+
+test("Escape closes the dialog", async () => {
+  const user = userEvent.setup()
+  render(<Harness />)
+  screen.getByRole("button", { name: "Close" }).focus()
+  await user.keyboard("{Escape}")
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
 })
