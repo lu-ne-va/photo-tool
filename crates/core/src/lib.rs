@@ -3,12 +3,14 @@ mod hash;
 mod query;
 mod rename;
 mod scan;
+mod similar;
 mod store;
 mod trash;
 mod walk;
 
 pub use group::{
-    file_names_match, groups_from_exact, with_name_matches, Group, Member, MemberKind, NameCandidate,
+    file_names_match, groups_from_exact, with_name_matches, Group, Member, MemberKind,
+    NameCandidate,
 };
 pub use hash::{group_exact, ContentHash, ExactGroup, HashError};
 pub use query::{
@@ -17,6 +19,10 @@ pub use query::{
 };
 pub use rename::{rename_member, RenameError};
 pub use scan::{ensure_thumbnail, run_scan, Progress, ScanError, ScanOutcome};
+pub use similar::{
+    color_percent, color_signature, lookalike_joins, ColorSignature, COLOR_SOFT,
+    STRUCTURE_COLOR_WAIVE, STRUCTURE_JOIN,
+};
 pub use store::{app_support_dir, open_store, Store, StoreError};
 pub use trash::{move_to_trash, TrashOutcome};
 pub use walk::{list_files, FileEntry, WalkError};
