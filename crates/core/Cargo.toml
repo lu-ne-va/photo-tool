@@ -6,7 +6,9 @@ publish = false
 
 [dependencies]
 blake3 = "1.8.9"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 rusqlite = "0.43.0"
 
 [dev-dependencies]
 blake3 = "1.8.9"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
