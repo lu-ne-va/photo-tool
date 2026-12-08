@@ -1,4 +1,7 @@
-use core::{folder_tree, group_detail, groups_for_folder, list_files, open_store, run_scan, Group, MemberKind};
+use core::{
+    folder_tree, group_detail, groups_for_folder, list_files, open_store, run_scan, Group,
+    MatchOptions, MemberKind,
+};
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
 use std::fs::{self, File};
@@ -145,7 +148,7 @@ fn scan_groups_fixture_and_skips_unreadable_and_shortcut() {
 
     let db = dir.path("db").join("cache.sqlite");
     let store = open_store(&db).unwrap();
-    let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
 
     assert!(!outcome.stopped);
     let groups = store.groups(outcome.scan_id).unwrap();
@@ -192,10 +195,10 @@ fn unchanged_file_is_not_hashed_again() {
     fs::write(root.join("same.txt"), b"hello").unwrap();
     let store = open_store(&dir.path("cache.sqlite")).unwrap();
 
-    run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
     let hashed = Arc::new(AtomicU64::new(0));
     let hashed_progress = Arc::clone(&hashed);
-    run_scan(&store, &root, &AtomicBool::new(false), |progress| {
+    run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |progress| {
         hashed_progress.store(progress.files_hashed, Ordering::SeqCst);
     })
     .unwrap();
@@ -213,13 +216,13 @@ fn cached_unreadable_file_is_skipped_and_readable_groups_remain() {
     fs::write(&locked, b"was-readable").unwrap();
     let store = open_store(&dir.path("cache.sqlite")).unwrap();
 
-    run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
     let _unlock = UnlockOnDrop(locked);
 
     let hashed = Arc::new(AtomicU64::new(0));
     let hashed_progress = Arc::clone(&hashed);
-    let outcome = run_scan(&store, &root, &AtomicBool::new(false), |progress| {
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |progress| {
         hashed_progress.store(progress.files_hashed, Ordering::SeqCst);
     })
     .unwrap();
@@ -258,7 +261,7 @@ fn photo_decoded_only_through_sips_gets_a_jpeg_thumbnail() {
 
     let db = dir.path("cache.sqlite");
     let store = open_store(&db).unwrap();
-    let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
     assert!(has_exact_pair(
         &store.groups(outcome.scan_id).unwrap(),
         "shot-a.tiff"
@@ -284,7 +287,7 @@ fn a_crop_is_not_an_exact_group() {
     std::io::Write::write_all(&mut file, &vec![0u8; 64 * 1024]).unwrap();
 
     let store = open_store(&dir.path("cache.sqlite")).unwrap();
-    let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
     let groups = store.groups(outcome.scan_id).unwrap();
     assert!(
         !groups.iter().any(|group| group
@@ -319,7 +322,7 @@ fn full_hash_runs_only_after_a_matching_first_block() {
 
     let hashed = Arc::new(AtomicU64::new(0));
     let hashed_progress = Arc::clone(&hashed);
-    let outcome = run_scan(&store, &root, &AtomicBool::new(false), |progress| {
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |progress| {
         hashed_progress.store(progress.files_hashed, Ordering::SeqCst);
     })
     .unwrap();
@@ -330,7 +333,7 @@ fn full_hash_runs_only_after_a_matching_first_block() {
     ));
 
     hashed.store(0, Ordering::SeqCst);
-    run_scan(&store, &root, &AtomicBool::new(false), |progress| {
+    run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |progress| {
         hashed_progress.store(progress.files_hashed, Ordering::SeqCst);
     })
     .unwrap();
@@ -373,7 +376,7 @@ fn unreadable_subdirectory_does_not_fail_list_files_or_run_scan() {
     }
 
     let store = open_store(&dir.path("cache.sqlite")).unwrap();
-    let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
     assert!(store.progress(outcome.scan_id).unwrap().skipped >= 1);
     assert!(has_exact_pair(
         &store.groups(outcome.scan_id).unwrap(),
@@ -410,7 +413,7 @@ fn stopped_scan_keeps_the_pair_without_waiting_to_thumbnail_it() {
     let db = dir.path("cache.sqlite");
     let store = open_store(&db).unwrap();
     let stop = AtomicBool::new(false);
-    let outcome = run_scan(&store, &root, &stop, |progress| {
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &stop, |progress| {
         if progress.files_hashed >= 2 {
             stop.store(true, Ordering::SeqCst);
         }
@@ -433,7 +436,7 @@ fn stopped_rescan_does_not_republish_cached_exact_groups() {
     save_jpeg(&image, &root.join("a-two.jpg"), 90);
     let store = open_store(&dir.path("cache.sqlite")).unwrap();
 
-    let finished = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    let finished = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
     assert!(!finished.stopped);
     assert!(has_exact_pair(
         &store.groups(finished.scan_id).unwrap(),
@@ -441,7 +444,7 @@ fn stopped_rescan_does_not_republish_cached_exact_groups() {
     ));
 
     let stop = AtomicBool::new(false);
-    let outcome = run_scan(&store, &root, &stop, |progress| {
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &stop, |progress| {
         if progress.files_seen >= 2 {
             stop.store(true, Ordering::SeqCst);
         }
@@ -464,14 +467,14 @@ fn stopped_rescan_does_not_relabel_cached_copies_as_name_matches() {
     save_jpeg(&image, &root.join("photo copy.jpg"), 90);
     let store = open_store(&dir.path("cache.sqlite")).unwrap();
 
-    let finished = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    let finished = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
     assert!(has_exact_pair(
         &store.groups(finished.scan_id).unwrap(),
         "photo.jpg"
     ));
 
     let stop = AtomicBool::new(false);
-    let outcome = run_scan(&store, &root, &stop, |progress| {
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &stop, |progress| {
         if progress.files_seen >= 2 {
             stop.store(true, Ordering::SeqCst);
         }
@@ -496,7 +499,7 @@ fn stop_keeps_the_pair_already_hashed_and_leaves_every_file_on_disk() {
     let before = list_files(&root).unwrap();
     let store = open_store(&dir.path("cache.sqlite")).unwrap();
     let stop = AtomicBool::new(false);
-    let outcome = run_scan(&store, &root, &stop, |progress| {
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &stop, |progress| {
         if progress.files_hashed >= 2 {
             stop.store(true, Ordering::SeqCst);
         }
@@ -527,7 +530,7 @@ fn renamed_jpegs_group_by_name_and_skip_other_types() {
 
     let db = dir.path("cache.sqlite");
     let store = open_store(&db).unwrap();
-    let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
     let groups = store.groups(outcome.scan_id).unwrap();
     assert_eq!(groups.len(), 1);
     let names: Vec<_> = groups[0]
@@ -548,4 +551,93 @@ fn renamed_jpegs_group_by_name_and_skip_other_types() {
     let group_id = groups_for_folder(&store, root_id).unwrap()[0].group_id;
     let detail = group_detail(&store, group_id).unwrap();
     assert!(detail.members.iter().all(|member| member.kind == MemberKind::Name));
+}
+
+#[test]
+fn run_scan_with_names_disabled_skips_name_groups() {
+    let dir = TempDir::new("names-off");
+    let root = dir.path("root");
+    fs::create_dir_all(&root).unwrap();
+    let img = photo();
+    save_jpeg(&img, &root.join("alpha.jpg"), 95);
+    save_jpeg(&img, &root.join("beta.jpg"), 95);
+    save_jpeg(
+        &checkerboard(),
+        &root.join("photo-1.jpg"),
+        90,
+    );
+    save_jpeg(
+        &RgbImage::from_pixel(8, 8, Rgb([9, 9, 9])),
+        &root.join("photo-1(copy).jpg"),
+        90,
+    );
+
+    let mut options = MatchOptions::default();
+    options.match_names = false;
+    let db = dir.path("cache.sqlite");
+    let store = open_store(&db).unwrap();
+    let saw_skip_naming = AtomicBool::new(false);
+    let outcome = run_scan(
+        &store,
+        &root,
+        &options,
+        &AtomicBool::new(false),
+        |progress| {
+            if progress.skip_naming {
+                saw_skip_naming.store(true, Ordering::SeqCst);
+            }
+        },
+    )
+    .unwrap();
+    assert!(saw_skip_naming.load(Ordering::SeqCst));
+    let groups = store.groups(outcome.scan_id).unwrap();
+    assert!(has_exact_pair(&groups, "alpha.jpg"));
+    assert!(
+        !groups
+            .iter()
+            .any(|g| g.members.iter().any(|m| m.kind == MemberKind::Name)),
+        "name-based merges should not run"
+    );
+    assert_eq!(groups.len(), 1, "only the identical-byte pair forms a group");
+}
+
+#[test]
+fn run_scan_with_lookalikes_disabled_sets_skip_flags_and_skips_embedding() {
+    let dir = TempDir::new("lookalikes-off");
+    let root = dir.path("root");
+    fs::create_dir_all(&root).unwrap();
+    let source = photo();
+    let photo_path = root.join("photo.jpg");
+    let photo_copy = root.join("photo-b.jpg");
+    save_jpeg(&source, &photo_path, 95);
+    save_jpeg(&source, &photo_copy, 95);
+    save_jpeg(&source, &root.join("recompressed.jpg"), 40);
+
+    let mut options = MatchOptions::default();
+    options.match_lookalikes = false;
+    let db = dir.path("cache.sqlite");
+    let store = open_store(&db).unwrap();
+    let skip_lookalikes_seen = AtomicBool::new(false);
+    let outcome = run_scan(
+        &store,
+        &root,
+        &options,
+        &AtomicBool::new(false),
+        |progress| {
+            if progress.skip_lookalikes {
+                skip_lookalikes_seen.store(true, Ordering::SeqCst);
+            }
+        },
+    )
+    .unwrap();
+    assert!(skip_lookalikes_seen.load(Ordering::SeqCst));
+    assert!(outcome.lookalike_unavailable.is_none());
+    let groups = store.groups(outcome.scan_id).unwrap();
+    assert!(
+        !groups.iter().any(|group| group.members.iter().any(|member| {
+            member.path.ends_with("recompressed.jpg") && member.kind == MemberKind::Similar
+        })),
+        "visual lookalikes should not join when disabled"
+    );
+    assert!(has_exact_pair(&groups, "photo.jpg"));
 }

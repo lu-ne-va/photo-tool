@@ -3,8 +3,10 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::scan::Progress;
-use crate::similar::{ColorSignature, Embedding, PhotoFeatures};
+use crate::scan::{MatchOptions, Progress};
+use crate::similar::{
+    ColorSignature, Embedding, PhotoFeatures, COLOR_SOFT, STRUCTURE_COLOR_WAIVE, STRUCTURE_JOIN,
+};
 use crate::{ContentHash, Group, Member, MemberKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +20,11 @@ pub struct ScanSummary {
     pub root: PathBuf,
     pub folder_name: String,
     pub finished_at_ms: i64,
+    pub match_names: bool,
+    pub match_lookalikes: bool,
+    pub structure_join: u8,
+    pub color_soft: u8,
+    pub structure_color_waive: u8,
 }
 
 pub struct Store {
@@ -120,6 +127,26 @@ pub fn open_store(path: &Path) -> Result<Store, StoreError> {
     ensure_column(&conn, "photo_embedding", "crops", "BLOB")?;
     ensure_scan_table(&conn)?;
     ensure_column(&conn, "scan", "complete", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&conn, "scan", "match_names", "INTEGER NOT NULL DEFAULT 1")?;
+    ensure_column(&conn, "scan", "match_lookalikes", "INTEGER NOT NULL DEFAULT 1")?;
+    ensure_column(
+        &conn,
+        "scan",
+        "structure_join",
+        &format!("INTEGER NOT NULL DEFAULT {STRUCTURE_JOIN}"),
+    )?;
+    ensure_column(
+        &conn,
+        "scan",
+        "color_soft",
+        &format!("INTEGER NOT NULL DEFAULT {COLOR_SOFT}"),
+    )?;
+    ensure_column(
+        &conn,
+        "scan",
+        "structure_color_waive",
+        &format!("INTEGER NOT NULL DEFAULT {STRUCTURE_COLOR_WAIVE}"),
+    )?;
 
     let store = Store {
         conn,
@@ -136,7 +163,8 @@ pub fn list_saved_scans(store: &Store) -> Result<Vec<ScanSummary>, StoreError> {
     let mut stmt = store
         .conn
         .prepare(
-            "SELECT id, root, folder_name, finished_at_ms
+            "SELECT id, root, folder_name, finished_at_ms,
+                    match_names, match_lookalikes, structure_join, color_soft, structure_color_waive
              FROM scan
              WHERE complete = 1
              ORDER BY finished_at_ms DESC
@@ -150,6 +178,29 @@ pub fn list_saved_scans(store: &Store) -> Result<Vec<ScanSummary>, StoreError> {
                 root: PathBuf::from(row.get::<_, String>(1)?),
                 folder_name: row.get(2)?,
                 finished_at_ms: row.get(3)?,
+                match_names: row.get::<_, i64>(4)? != 0,
+                match_lookalikes: row.get::<_, i64>(5)? != 0,
+                structure_join: u8::try_from(row.get::<_, i64>(6)?).map_err(|_| {
+                    rusqlite::Error::InvalidColumnType(
+                        6,
+                        "structure_join".to_string(),
+                        rusqlite::types::Type::Integer,
+                    )
+                })?,
+                color_soft: u8::try_from(row.get::<_, i64>(7)?).map_err(|_| {
+                    rusqlite::Error::InvalidColumnType(
+                        7,
+                        "color_soft".to_string(),
+                        rusqlite::types::Type::Integer,
+                    )
+                })?,
+                structure_color_waive: u8::try_from(row.get::<_, i64>(8)?).map_err(|_| {
+                    rusqlite::Error::InvalidColumnType(
+                        8,
+                        "structure_color_waive".to_string(),
+                        rusqlite::types::Type::Integer,
+                    )
+                })?,
             })
         })
         .map_err(sqlite_error)?
@@ -507,6 +558,7 @@ impl Store {
         &self,
         root: &Path,
         groups: &[Group],
+        options: &MatchOptions,
         progress: Progress,
         stopped: bool,
     ) -> Result<(i64, Vec<(i64, PathBuf)>), StoreError> {
@@ -514,7 +566,7 @@ impl Store {
         self.conn
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(sqlite_error)?;
-        let written = self.insert_finished_scan(&root, groups, progress, stopped);
+        let written = self.insert_finished_scan(&root, groups, options, progress, stopped);
         match written {
             Ok((scan_id, members)) => {
                 self.conn.execute_batch("COMMIT").map_err(sqlite_error)?;
@@ -531,15 +583,18 @@ impl Store {
         &self,
         root: &Path,
         groups: &[Group],
+        options: &MatchOptions,
         progress: Progress,
         stopped: bool,
     ) -> Result<(i64, Vec<(i64, PathBuf)>), StoreError> {
+        let t = options.lookalike;
         self.conn
             .execute(
                 "INSERT INTO scan
                     (root, folder_name, finished_at_ms, stopped, complete,
-                     files_seen, files_hashed, photos_compared, photos_matched, skipped)
-                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9)",
+                     files_seen, files_hashed, photos_compared, photos_matched, skipped,
+                     match_names, match_lookalikes, structure_join, color_soft, structure_color_waive)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     path_text(root),
                     folder_name_from_root(root),
@@ -550,6 +605,11 @@ impl Store {
                     sql_u64(progress.photos_compared)?,
                     sql_u64(progress.photos_matched)?,
                     sql_u64(progress.skipped)?,
+                    i64::from(options.match_names),
+                    i64::from(options.match_lookalikes),
+                    i64::from(t.structure_join),
+                    i64::from(t.color_soft),
+                    i64::from(t.structure_color_waive),
                 ],
             )
             .map_err(sqlite_error)?;

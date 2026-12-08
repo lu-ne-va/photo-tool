@@ -1,6 +1,6 @@
 use core::{
     folder_tree, group_detail, groups_for_folder, open_store, rename_member, run_scan, FolderNode,
-    FolderTag, Store,
+    FolderTag, MatchOptions, Store,
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
@@ -84,7 +84,7 @@ fn library(label: &str) -> Library {
 
     let db = dir.path("cache.sqlite");
     let store = open_store(&db).unwrap();
-    let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
     assert!(!outcome.stopped);
     let scan_id = outcome.scan_id;
     let nodes = folder_tree(&store, scan_id).unwrap();
@@ -151,6 +151,7 @@ fn resolved_does_not_carry_to_the_next_scan() {
     let outcome = run_scan(
         &lib.store,
         &lib._dir.path("library"),
+        &MatchOptions::default(),
         &AtomicBool::new(false),
         |_| {},
     )

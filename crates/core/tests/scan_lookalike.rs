@@ -1,4 +1,4 @@
-use core::{list_files, open_store, run_scan, MemberKind};
+use core::{list_files, open_store, run_scan, MatchOptions, MemberKind};
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
 use std::fs::{self, File};
@@ -121,7 +121,7 @@ fn scan_groups_recompress_as_similar_and_second_scan_uses_embedding_cache() {
 
     let db = dir.path("cache.sqlite");
     let store = open_store(&db).unwrap();
-    let first = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    let first = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
     assert!(!first.stopped);
 
     let groups = store.groups(first.scan_id).unwrap();
@@ -159,7 +159,7 @@ fn scan_groups_recompress_as_similar_and_second_scan_uses_embedding_cache() {
     let hashed_progress = Arc::clone(&hashed);
     let compared_progress = Arc::clone(&compared);
     let matched_progress = Arc::clone(&matched);
-    let second = run_scan(&store, &root, &AtomicBool::new(false), |progress| {
+    let second = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |progress| {
         hashed_progress.store(progress.files_hashed, Ordering::SeqCst);
         compared_progress.store(progress.photos_compared, Ordering::SeqCst);
         matched_progress.store(progress.photos_matched, Ordering::SeqCst);
@@ -207,7 +207,7 @@ fn stop_during_compare_keeps_partial_groups() {
     let store = open_store(&db).unwrap();
     let before = list_files(&root).unwrap();
     let stop = AtomicBool::new(false);
-    let outcome = run_scan(&store, &root, &stop, |progress| {
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &stop, |progress| {
         if progress.photos_compared >= 1 {
             stop.store(true, Ordering::SeqCst);
         }

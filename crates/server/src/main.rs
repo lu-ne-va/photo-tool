@@ -16,7 +16,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use photo_core::{
     app_support_dir, ensure_thumbnail, folder_tree, group_detail, groups_for_folder, list_saved_scans,
-    move_to_trash, open_store, rename_member, run_scan, FolderNode, FolderTag, MemberKind, MemberView,
+    move_to_trash, open_store, rename_member, run_scan, FolderNode, FolderTag, MatchOptions, MemberKind,
+    MemberView,
     Progress, ScanSummary,
     RenameError, ScanError, Store, StoreError, WalkError,
 };
@@ -332,7 +333,7 @@ fn run_scan_thread(database: PathBuf, root: PathBuf, run: Arc<ScanRun>) {
         }
     };
     let progress = Arc::clone(&run);
-    let outcome = run_scan(&store, &root, &run.stop, move |update| {
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &run.stop, move |update| {
         *progress.progress.lock().expect("progress lock") = update;
     });
     match outcome {

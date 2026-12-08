@@ -2,8 +2,8 @@
 //! and every test points `MODEL_ENV` at a missing file before scanning.
 
 use core::{
-    color_signature, list_files, model_runs, open_store, run_scan, Embedding, MemberKind,
-    PhotoFeatures, MODEL_ENV,
+    color_signature, list_files, model_runs, open_store, run_scan, Embedding, MatchOptions,
+    MemberKind, PhotoFeatures, MODEL_ENV,
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, Rgb, RgbImage};
@@ -76,7 +76,7 @@ fn missing_model_still_writes_exact_and_name_groups() {
 
     let store = open_store(&dir.path("cache.sqlite")).unwrap();
     let runs = model_runs();
-    let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
     assert_eq!(model_runs(), runs);
     assert!(!outcome.stopped);
     let reason = outcome.lookalike_unavailable.expect("scan says why");
@@ -130,7 +130,7 @@ fn missing_model_still_joins_photos_with_cached_embeddings() {
             .unwrap();
     }
 
-    let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
     assert!(
         outcome.lookalike_unavailable.is_none(),
         "every photo was cached"

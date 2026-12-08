@@ -1,4 +1,7 @@
-use core::{list_saved_scans, open_store, prune_saved_scans, run_scan, MemberKind};
+use core::{
+    list_saved_scans, open_store, prune_saved_scans, run_scan, LookalikeThresholds, MatchOptions,
+    MemberKind,
+};
 use rusqlite::params;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -283,9 +286,9 @@ fn second_successful_write_keeps_first_scan_groups() {
     fs::write(root.join("b.jpg"), b"same").unwrap();
     let store = open_store(&db.path()).unwrap();
 
-    let first = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    let first = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
     assert!(!first.stopped);
-    let second = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    let second = run_scan(&store, &root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
     assert!(!second.stopped);
     assert_ne!(first.scan_id, second.scan_id);
 
@@ -302,7 +305,7 @@ fn stopped_scan_is_not_listed_but_has_scan_id() {
     fs::write(root.join("b.jpg"), vec![0u8; 2_000_000]).unwrap();
     let store = open_store(&db.path()).unwrap();
     let stop = AtomicBool::new(false);
-    let outcome = run_scan(&store, &root, &stop, |progress| {
+    let outcome = run_scan(&store, &root, &MatchOptions::default(), &stop, |progress| {
         if progress.files_seen >= 1 {
             stop.store(true, Ordering::SeqCst);
         }
@@ -359,4 +362,42 @@ fn open_store_deletes_stopped_scans_and_dependent_rows() {
         )
         .unwrap();
     assert_eq!(groups, 0);
+}
+
+#[test]
+fn completed_scan_summary_includes_match_options() {
+    let db = TempDb::new();
+    let root = db.dir.join("photos");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.jpg"), b"same-bytes").unwrap();
+    fs::write(root.join("b.jpg"), b"same-bytes").unwrap();
+
+    let mut options = MatchOptions::default();
+    options.match_names = false;
+    options.match_lookalikes = true;
+    options.lookalike = LookalikeThresholds {
+        structure_join: 80,
+        color_soft: 50,
+        structure_color_waive: 90,
+    };
+
+    let store = open_store(&db.path()).unwrap();
+    run_scan(
+        &store,
+        &root,
+        &options,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+
+    let scans = list_saved_scans(&store).unwrap();
+    assert_eq!(scans.len(), 1);
+    let summary = &scans[0];
+    assert_eq!(summary.root, fs::canonicalize(&root).unwrap());
+    assert!(!summary.match_names);
+    assert!(summary.match_lookalikes);
+    assert_eq!(summary.structure_join, 80);
+    assert_eq!(summary.color_soft, 50);
+    assert_eq!(summary.structure_color_waive, 90);
 }

@@ -1,7 +1,7 @@
 //! `model_runs` is process-wide, so every test here holds `MODEL` and this file
 //! stays its own test binary.
 
-use core::{model_runs, open_store, run_scan, Group};
+use core::{model_runs, open_store, run_scan, Group, MatchOptions};
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
 use std::fs::{self, File};
@@ -98,7 +98,7 @@ fn texture_scene(index: u32) -> RgbImage {
 fn scan_groups(root: &Path, db: &Path) -> (Vec<Group>, u64) {
     let store = open_store(db).unwrap();
     let before = model_runs();
-    let outcome = run_scan(&store, root, &AtomicBool::new(false), |_| {}).unwrap();
+    let outcome = run_scan(&store, root, &MatchOptions::default(), &AtomicBool::new(false), |_| {}).unwrap();
     let runs = model_runs() - before;
     assert!(!outcome.stopped);
     (store.groups(outcome.scan_id).unwrap(), runs)

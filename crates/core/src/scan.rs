@@ -95,6 +95,8 @@ pub struct Progress {
     pub stage: ScanStage,
     pub stage_done: u64,
     pub stage_total: u64,
+    pub skip_naming: bool,
+    pub skip_lookalikes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +118,7 @@ pub enum ScanError {
 pub fn run_scan(
     store: &Store,
     root: &Path,
+    options: &MatchOptions,
     stop: &AtomicBool,
     on_progress: impl Fn(Progress),
 ) -> Result<ScanOutcome, ScanError> {
@@ -123,7 +126,11 @@ pub fn run_scan(
         path: root.to_path_buf(),
         message: err.to_string(),
     })?;
-    let mut progress = Progress::default();
+    let mut progress = Progress {
+        skip_naming: !options.match_names,
+        skip_lookalikes: !options.match_lookalikes,
+        ..Progress::default()
+    };
     let listed = list_files_with_skips_progress(&root, &mut |found| {
         progress.stage = ScanStage::Listing;
         progress.stage_done = found;
@@ -161,72 +168,80 @@ pub fn run_scan(
             size: file.size,
         })
         .collect();
-    progress.stage = ScanStage::Naming;
-    progress.stage_done = 0;
-    progress.stage_total = photos.len() as u64;
-    on_progress(progress);
-    let mut groups = with_name_matches_progress(groups_from_exact(exact), &photos, &mut |done| {
-        progress.stage_done = done;
+    let mut groups = groups_from_exact(exact);
+    if options.match_names {
+        progress.stage = ScanStage::Naming;
+        progress.stage_done = 0;
+        progress.stage_total = photos.len() as u64;
         on_progress(progress);
-    });
-    let photo_total = exact_files
-        .iter()
-        .filter(|(file, _)| is_photo(&file.path))
-        .count() as u64;
-    progress.stage = ScanStage::Embedding;
-    progress.stage_done = 0;
-    progress.stage_total = photo_total;
-    on_progress(progress);
-    let Embedded {
-        features: embedded,
-        unavailable: lookalike_unavailable,
-    } = embed_photos(
-        store,
-        &exact_files,
-        stop,
-        &mut progress,
-        &mut stopped,
-        &on_progress,
-    )?;
-    let lookalikes: Vec<LookalikePhoto> = photos
-        .iter()
-        .filter(|photo| embedded.contains_key(&photo.path))
-        .map(|photo| LookalikePhoto {
-            path: photo.path.clone(),
-            size: photo.size,
-        })
-        .collect();
-    progress.stage = ScanStage::Matching;
-    progress.stage_done = 0;
-    progress.stage_total = lookalikes.len() as u64;
-    on_progress(progress);
-    let matched = with_lookalike_matches_until(
-        groups,
-        &lookalikes,
-        |candidate, reference| {
-            let candidate = embedded.get(candidate)?;
-            let reference = embedded.get(reference)?;
-            Some((
-                lookalike_score(candidate, reference),
-                color_percent(&candidate.color, &reference.color),
-            ))
-        },
-        &LookalikeThresholds::default(),
-        stop,
-        |photos| {
-            progress.photos_matched = photos;
-            progress.stage_done = photos;
+        groups = with_name_matches_progress(groups, &photos, &mut |done| {
+            progress.stage_done = done;
             on_progress(progress);
-        },
-    );
-    stopped |= matched.stopped;
-    groups = matched.groups;
+        });
+    }
+
+    let mut lookalike_unavailable = None;
+    if options.match_lookalikes {
+        let photo_total = exact_files
+            .iter()
+            .filter(|(file, _)| is_photo(&file.path))
+            .count() as u64;
+        progress.stage = ScanStage::Embedding;
+        progress.stage_done = 0;
+        progress.stage_total = photo_total;
+        on_progress(progress);
+        let Embedded {
+            features: embedded,
+            unavailable,
+        } = embed_photos(
+            store,
+            &exact_files,
+            stop,
+            &mut progress,
+            &mut stopped,
+            &on_progress,
+        )?;
+        lookalike_unavailable = unavailable;
+        let lookalikes: Vec<LookalikePhoto> = photos
+            .iter()
+            .filter(|photo| embedded.contains_key(&photo.path))
+            .map(|photo| LookalikePhoto {
+                path: photo.path.clone(),
+                size: photo.size,
+            })
+            .collect();
+        progress.stage = ScanStage::Matching;
+        progress.stage_done = 0;
+        progress.stage_total = lookalikes.len() as u64;
+        on_progress(progress);
+        let matched = with_lookalike_matches_until(
+            groups,
+            &lookalikes,
+            |candidate, reference| {
+                let candidate = embedded.get(candidate)?;
+                let reference = embedded.get(reference)?;
+                Some((
+                    lookalike_score(candidate, reference),
+                    color_percent(&candidate.color, &reference.color),
+                ))
+            },
+            &options.lookalike,
+            stop,
+            |photos| {
+                progress.photos_matched = photos;
+                progress.stage_done = photos;
+                on_progress(progress);
+            },
+        );
+        stopped |= matched.stopped;
+        groups = matched.groups;
+    }
 
     progress.stage = ScanStage::Saving;
     progress.stage_done = 1;
     progress.stage_total = 1;
     on_progress(progress);
-    let (scan_id, members) = store.write_scan(&root, &groups, progress, stopped)?;
+    let (scan_id, members) = store.write_scan(&root, &groups, options, progress, stopped)?;
     if !stopped {
         write_thumbnails(store, scan_id, &members, &mut |done, total| {
             progress.stage = ScanStage::Thumbnails;
