@@ -312,7 +312,12 @@ fn run_scan_thread(database: PathBuf, root: PathBuf, run: Arc<ScanRun>) {
         *progress.progress.lock().expect("progress lock") = update;
     });
     match outcome {
-        Ok(outcome) => run.stopped.store(outcome.stopped, Ordering::SeqCst),
+        Ok(outcome) => {
+            if let Some(message) = &outcome.lookalike_unavailable {
+                eprintln!("scan finished without lookalike matching: {message}");
+            }
+            run.stopped.store(outcome.stopped, Ordering::SeqCst);
+        }
         Err(err) => {
             let message = scan_error_message(&err);
             eprintln!("scan failed: {message}");

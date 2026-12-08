@@ -30,6 +30,9 @@ pub struct Progress {
 pub struct ScanOutcome {
     pub scope_id: i64,
     pub stopped: bool,
+    /// Why new photos could not be embedded. Exact and name groups are still
+    /// written, and photos with cached embeddings still join as lookalikes.
+    pub lookalike_unavailable: Option<String>,
 }
 
 #[derive(Debug)]
@@ -82,7 +85,10 @@ pub fn run_scan(
         })
         .collect();
     let mut groups = with_name_matches(groups_from_exact(exact), &photos);
-    let embedded = embed_photos(
+    let Embedded {
+        features: embedded,
+        unavailable: lookalike_unavailable,
+    } = embed_photos(
         store,
         &exact_files,
         stop,
@@ -122,7 +128,11 @@ pub fn run_scan(
     if !stopped {
         write_thumbnails(store, scope_id, &members)?;
     }
-    Ok(ScanOutcome { scope_id, stopped })
+    Ok(ScanOutcome {
+        scope_id,
+        stopped,
+        lookalike_unavailable,
+    })
 }
 
 /// Size, then a 4096-byte prefix. A full BLAKE3 runs only when that prefix matches
@@ -258,8 +268,15 @@ fn exact_groups_from_hashes(files: &[(FileEntry, ContentHash)]) -> Vec<ExactGrou
     groups
 }
 
+struct Embedded {
+    features: HashMap<PathBuf, PhotoFeatures>,
+    unavailable: Option<String>,
+}
+
 /// Cache or compute one embedding per photo. `photos_compared` counts each photo
 /// visited, including a cache hit, so a stop mid-loop keeps the embeddings so far.
+/// A photo that fails to decode or to run through the model is skipped. Once the
+/// model is unavailable, only cache hits are used.
 fn embed_photos(
     store: &Store,
     files: &[(FileEntry, ContentHash)],
@@ -267,8 +284,9 @@ fn embed_photos(
     progress: &mut Progress,
     stopped: &mut bool,
     on_progress: &impl Fn(Progress),
-) -> Result<HashMap<PathBuf, PhotoFeatures>, ScanError> {
+) -> Result<Embedded, ScanError> {
     let mut embedded = HashMap::new();
+    let mut unavailable = None;
     for (file, _) in files {
         if stop.load(Ordering::SeqCst) {
             *stopped = true;
@@ -277,35 +295,35 @@ fn embed_photos(
         if !is_photo(&file.path) {
             continue;
         }
-        let features = match store.cached_embedding(&file.path, file.size, file.modified_ms) {
-            Some(features) => features,
-            None => match photo_features(&file.path) {
+        progress.photos_compared += 1;
+        if let Some(features) = store.cached_embedding(&file.path, file.size, file.modified_ms) {
+            embedded.insert(file.path.clone(), features);
+        } else if unavailable.is_none() {
+            match photo_features(&file.path) {
                 Ok(features) => {
                     store.save_embedding(&file.path, file.size, file.modified_ms, &features)?;
-                    features
+                    embedded.insert(file.path.clone(), features);
                 }
-                Err(SimilarError::Io { .. }) => {
-                    progress.skipped += 1;
-                    progress.photos_compared += 1;
-                    on_progress(*progress);
-                    continue;
-                }
+                Err(SimilarError::Io { .. }) => progress.skipped += 1,
                 Err(SimilarError::Model(message)) => {
-                    return Err(ScanError::Io {
-                        path: file.path.clone(),
-                        message,
-                    });
+                    eprintln!("lookalike skipped {}: {message}", file.path.display());
+                    progress.skipped += 1;
                 }
-            },
-        };
-        embedded.insert(file.path.clone(), features);
-        progress.photos_compared += 1;
+                Err(SimilarError::ModelUnavailable(message)) => {
+                    eprintln!("lookalike matching unavailable: {message}");
+                    unavailable = Some(message);
+                }
+            }
+        }
         on_progress(*progress);
     }
     if stop.load(Ordering::SeqCst) {
         *stopped = true;
     }
-    Ok(embedded)
+    Ok(Embedded {
+        features: embedded,
+        unavailable,
+    })
 }
 
 const GENERATED_WIDTH: u32 = 500;

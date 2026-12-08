@@ -113,8 +113,14 @@ pub struct PhotoFeatures {
 
 #[derive(Debug)]
 pub enum SimilarError {
-    Io { path: PathBuf, message: String },
+    Io {
+        path: PathBuf,
+        message: String,
+    },
+    /// One image failed inside the model.
     Model(String),
+    /// The model could not be found or loaded, so no photo can be embedded.
+    ModelUnavailable(String),
 }
 
 static MODEL_RUNS: AtomicU64 = AtomicU64::new(0);
@@ -246,39 +252,66 @@ fn embedder() -> Result<&'static Embedder, SimilarError> {
     EMBEDDER
         .get_or_init(init_embedder)
         .as_ref()
-        .map_err(|message| SimilarError::Model(message.clone()))
+        .map_err(|message| SimilarError::ModelUnavailable(message.clone()))
 }
 
 fn init_embedder() -> Result<Embedder, String> {
+    let path = model_path()?;
     let env = ort::init().build().map_err(|err| err.to_string())?;
     let session = ort::session::Session::builder(&env)
         .map_err(|err| err.to_string())?
         .with_intra_threads(2)
         .map_err(|err| err.to_string())?
-        .commit_from_file(model_path())
-        .map_err(|err| err.to_string())?;
+        .commit_from_file(&path)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
     Ok(Embedder {
         session: Mutex::new(session),
     })
 }
 
-/// Dev and tests use `CARGO_MANIFEST_DIR/../../assets/models`; the app uses the file beside the executable, then Application Support.
-fn model_path() -> PathBuf {
-    let from_manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../assets/models")
-        .join(MODEL_FILE);
-    if from_manifest.is_file() {
-        return from_manifest;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let beside = dir.join(MODEL_FILE);
-            if beside.is_file() {
-                return beside;
-            }
+/// Set to a model file to use it instead of searching. A path that is not a
+/// file makes the model unavailable rather than falling back.
+pub const MODEL_ENV: &str = "PHOTO_TOOL_MODEL";
+
+fn model_path() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os(MODEL_ENV) {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
         }
+        return Err(format!("{MODEL_ENV} is not a file: {}", path.display()));
     }
-    crate::app_support_dir().join("models").join(MODEL_FILE)
+    let candidates = model_candidates(
+        std::env::current_exe().ok().as_deref(),
+        &crate::app_support_dir(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    );
+    if let Some(found) = candidates.iter().find(|path| path.is_file()) {
+        return Ok(found.clone());
+    }
+    let tried: Vec<String> = candidates
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    Err(format!(
+        "{MODEL_FILE} not found; looked in {}",
+        tried.join(", ")
+    ))
+}
+
+/// Beside the executable, its `models/`, a macOS bundle's `Resources/models/`,
+/// Application Support `models/`, then the checkout's `assets/models` so
+/// `cargo run` and tests work without installing anything.
+fn model_candidates(exe: Option<&Path>, app_support: &Path, manifest_dir: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe.and_then(Path::parent) {
+        candidates.push(dir.join(MODEL_FILE));
+        candidates.push(dir.join("models").join(MODEL_FILE));
+        candidates.push(dir.join("../Resources/models").join(MODEL_FILE));
+    }
+    candidates.push(app_support.join("models").join(MODEL_FILE));
+    candidates.push(manifest_dir.join("../../assets/models").join(MODEL_FILE));
+    candidates
 }
 
 fn preprocess(img: &DynamicImage) -> Vec<f32> {
@@ -383,5 +416,45 @@ fn io_error(path: &Path, message: String) -> SimilarError {
     SimilarError::Io {
         path: path.to_path_buf(),
         message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model_candidates;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn packaged_locations_come_before_the_checkout() {
+        let candidates = model_candidates(
+            Some(Path::new(
+                "/Applications/Photo Tool.app/Contents/MacOS/server",
+            )),
+            Path::new("/Users/me/Library/Application Support/photo-tool"),
+            Path::new("/src/photo-tool/crates/core"),
+        );
+        let expected: Vec<PathBuf> = [
+            "/Applications/Photo Tool.app/Contents/MacOS/mobilenet_v2.onnx",
+            "/Applications/Photo Tool.app/Contents/MacOS/models/mobilenet_v2.onnx",
+            "/Applications/Photo Tool.app/Contents/MacOS/../Resources/models/mobilenet_v2.onnx",
+            "/Users/me/Library/Application Support/photo-tool/models/mobilenet_v2.onnx",
+            "/src/photo-tool/crates/core/../../assets/models/mobilenet_v2.onnx",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        assert_eq!(candidates, expected);
+    }
+
+    #[test]
+    fn unknown_executable_still_checks_application_support_and_checkout() {
+        let candidates = model_candidates(None, Path::new("/support"), Path::new("/src/core"));
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("/support/models/mobilenet_v2.onnx"),
+                PathBuf::from("/src/core/../../assets/models/mobilenet_v2.onnx"),
+            ]
+        );
     }
 }

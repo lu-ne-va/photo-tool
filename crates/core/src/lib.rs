@@ -22,7 +22,7 @@ pub use scan::{ensure_thumbnail, run_scan, Progress, ScanError, ScanOutcome};
 pub use similar::{
     color_percent, color_signature, decode_photo, embed_image, lookalike_joins, lookalike_score,
     model_runs, photo_features, structure_percent, ColorSignature, Embedding, PhotoFeatures,
-    SimilarError, COLOR_SOFT, STRUCTURE_COLOR_WAIVE, STRUCTURE_JOIN,
+    SimilarError, COLOR_SOFT, MODEL_ENV, STRUCTURE_COLOR_WAIVE, STRUCTURE_JOIN,
 };
 pub use store::{app_support_dir, open_store, Store, StoreError};
 pub use trash::{move_to_trash, TrashOutcome};
