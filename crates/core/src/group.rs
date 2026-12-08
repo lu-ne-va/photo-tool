@@ -1,6 +1,9 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::mpsc;
+use std::thread;
 
 use crate::hash::ExactGroup;
 use crate::lookalike_joins;
@@ -231,151 +234,276 @@ fn union(parent: &mut [usize], left: usize, right: usize) {
     }
 }
 
+pub struct LookalikeMatches {
+    pub groups: Vec<Group>,
+    /// Stop arrived before every photo was compared. `groups` joins only the
+    /// pairs scored by then.
+    pub stopped: bool,
+}
+
 pub fn with_lookalike_matches(
     groups: Vec<Group>,
     photos: &[LookalikePhoto],
-    score: impl Fn(&Path, &Path) -> Option<(u8, u8)>,
+    score: impl Fn(&Path, &Path) -> Option<(u8, u8)> + Sync,
 ) -> Vec<Group> {
+    with_lookalike_matches_until(groups, photos, score, &AtomicBool::new(false), |_| {}).groups
+}
+
+/// Photos not already grouped are scored once against each other and against
+/// each group's largest file, always the smaller file against the larger.
+/// `on_compared` gets how many of those photos have every pair scored.
+///
+/// Joining is greedy over those scores: the best join to an existing group
+/// first, else the best new pair, until nothing joins. A group is joined
+/// through its largest file, which changes when a larger photo joins.
+pub fn with_lookalike_matches_until(
+    groups: Vec<Group>,
+    photos: &[LookalikePhoto],
+    score: impl Fn(&Path, &Path) -> Option<(u8, u8)> + Sync,
+    stop: &AtomicBool,
+    mut on_compared: impl FnMut(u64),
+) -> LookalikeMatches {
     let mut groups = groups;
-    let mut grouped: HashSet<PathBuf> = HashSet::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     for group in &groups {
         for member in &group.members {
-            grouped.insert(member.path.clone());
+            seen.insert(member.path.clone());
         }
     }
-    let mut seen = grouped;
     let mut pending = Vec::new();
     for photo in photos {
         if seen.insert(photo.path.clone()) {
             pending.push(photo.clone());
         }
     }
+    let hosts: Vec<Option<LookalikePhoto>> = groups
+        .iter()
+        .map(|group| {
+            (!group.members.is_empty()).then(|| LookalikePhoto {
+                path: group.largest_path.clone(),
+                size: member_size(group, &group.largest_path),
+            })
+        })
+        .collect();
 
-    loop {
-        if attach_best_lookalike(&mut groups, &mut pending, &score) {
-            continue;
-        }
-        if pair_best_lookalike(&mut groups, &mut pending, &score) {
-            continue;
-        }
-        break;
-    }
+    let rows = score_rows(&pending, &hosts, &score, stop, &mut on_compared);
+    let stopped = rows.len() < pending.len();
+    join_greedily(&mut groups, &pending, rows);
 
     let mut groups: Vec<Group> = groups
         .into_iter()
         .filter(|group| group.members.len() >= 2)
         .collect();
     sort_groups(&mut groups);
-    groups
+    LookalikeMatches { groups, stopped }
 }
 
-struct LookalikeChoice {
+/// Joining scores of one pending photo against every group host and every
+/// later pending photo.
+struct ScoredRow {
+    photo: usize,
+    hosts: Vec<(usize, u8)>,
+    peers: Vec<(usize, u8)>,
+}
+
+fn score_rows<F>(
+    pending: &[LookalikePhoto],
+    hosts: &[Option<LookalikePhoto>],
+    score: &F,
+    stop: &AtomicBool,
+    on_compared: &mut impl FnMut(u64),
+) -> Vec<ScoredRow>
+where
+    F: Fn(&Path, &Path) -> Option<(u8, u8)> + Sync,
+{
+    let next = AtomicUsize::new(0);
+    let workers = thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(pending.len());
+    let mut rows = Vec::with_capacity(pending.len());
+    thread::scope(|scope| {
+        let (sender, receiver) = mpsc::channel();
+        for _ in 0..workers {
+            let sender = sender.clone();
+            let next = &next;
+            scope.spawn(move || {
+                while !stop.load(AtomicOrdering::SeqCst) {
+                    let photo = next.fetch_add(1, AtomicOrdering::Relaxed);
+                    if photo >= pending.len() {
+                        break;
+                    }
+                    if sender
+                        .send(score_row(photo, pending, hosts, score))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        for row in receiver {
+            rows.push(row);
+            on_compared(u64::try_from(rows.len()).unwrap_or(u64::MAX));
+        }
+    });
+    rows
+}
+
+fn score_row(
+    photo: usize,
+    pending: &[LookalikePhoto],
+    hosts: &[Option<LookalikePhoto>],
+    score: &impl Fn(&Path, &Path) -> Option<(u8, u8)>,
+) -> ScoredRow {
+    let this = &pending[photo];
+    let hosts = hosts
+        .iter()
+        .enumerate()
+        .filter_map(|(group, host)| Some((group, pair_structure(score, this, host.as_ref()?)?)))
+        .collect();
+    let peers = ((photo + 1)..pending.len())
+        .filter_map(|other| Some((other, pair_structure(score, this, &pending[other])?)))
+        .collect();
+    ScoredRow {
+        photo,
+        hosts,
+        peers,
+    }
+}
+
+/// Better joins sort higher: higher structure, then a larger reference, then
+/// the smaller reference path, then the smaller photo path.
+#[derive(PartialEq, Eq)]
+struct Choice {
     structure: u8,
     reference_size: u64,
     reference_path: PathBuf,
     photo_path: PathBuf,
 }
 
-fn beats(choice: &LookalikeChoice, current: &LookalikeChoice) -> bool {
-    (choice.structure, choice.reference_size)
-        .cmp(&(current.structure, current.reference_size))
-        .then_with(|| {
-            current
-                .reference_path
-                .cmp(&choice.reference_path)
-                .then_with(|| current.photo_path.cmp(&choice.photo_path))
-        })
-        == Ordering::Greater
+impl Ord for Choice {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.structure, self.reference_size)
+            .cmp(&(other.structure, other.reference_size))
+            .then_with(|| other.reference_path.cmp(&self.reference_path))
+            .then_with(|| other.photo_path.cmp(&self.photo_path))
+    }
 }
 
-fn attach_best_lookalike(
-    groups: &mut [Group],
-    pending: &mut Vec<LookalikePhoto>,
-    score: &impl Fn(&Path, &Path) -> Option<(u8, u8)>,
-) -> bool {
-    let mut best: Option<(LookalikeChoice, usize, usize)> = None;
-    for (photo_index, photo) in pending.iter().enumerate() {
-        for (group_index, group) in groups.iter().enumerate() {
-            if group.members.is_empty() {
-                continue;
-            }
-            let Some(structure) = joining_structure(score, &photo.path, &group.largest_path) else {
-                continue;
-            };
-            let choice = LookalikeChoice {
-                structure,
-                reference_size: member_size(group, &group.largest_path),
-                reference_path: group.largest_path.clone(),
-                photo_path: photo.path.clone(),
-            };
-            if best
-                .as_ref()
-                .is_none_or(|(current, _, _)| beats(&choice, current))
-            {
-                best = Some((choice, photo_index, group_index));
-            }
-        }
+impl PartialOrd for Choice {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
-    let Some((choice, photo_index, group_index)) = best else {
-        return false;
-    };
-    let photo = pending.swap_remove(photo_index);
-    add_similar_member(
-        &mut groups[group_index],
-        photo.path,
-        photo.size,
-        choice.structure,
-    );
-    true
 }
 
-fn pair_best_lookalike(
-    groups: &mut Vec<Group>,
-    pending: &mut Vec<LookalikePhoto>,
-    score: &impl Fn(&Path, &Path) -> Option<(u8, u8)>,
-) -> bool {
-    let mut best: Option<(LookalikeChoice, usize, usize)> = None;
-    for left in 0..pending.len() {
-        for right in (left + 1)..pending.len() {
-            let (reference_index, candidate_index) =
-                if is_reference(&pending[left], &pending[right]) {
-                    (left, right)
-                } else {
-                    (right, left)
-                };
-            let reference = &pending[reference_index];
-            let candidate = &pending[candidate_index];
-            let Some(structure) = joining_structure(score, &candidate.path, &reference.path) else {
-                continue;
+fn choice(reference: &LookalikePhoto, photo: &LookalikePhoto, structure: u8) -> Choice {
+    Choice {
+        structure,
+        reference_size: reference.size,
+        reference_path: reference.path.clone(),
+        photo_path: photo.path.clone(),
+    }
+}
+
+/// Heaps hold every join that was valid when pushed; an entry whose photo has
+/// joined, or whose group has a new largest file, is skipped when popped.
+fn join_greedily(groups: &mut Vec<Group>, pending: &[LookalikePhoto], rows: Vec<ScoredRow>) {
+    let mut waiting = vec![true; pending.len()];
+    let mut peers: Vec<Vec<(usize, u8)>> = vec![Vec::new(); pending.len()];
+    let mut attaches: BinaryHeap<(Choice, usize, usize)> = BinaryHeap::new();
+    let mut pairs: BinaryHeap<(Choice, usize, usize)> = BinaryHeap::new();
+    for row in rows {
+        let photo = &pending[row.photo];
+        for (group, structure) in row.hosts {
+            let host = LookalikePhoto {
+                path: groups[group].largest_path.clone(),
+                size: member_size(&groups[group], &groups[group].largest_path),
             };
-            let choice = LookalikeChoice {
-                structure,
-                reference_size: reference.size,
-                reference_path: reference.path.clone(),
-                photo_path: candidate.path.clone(),
+            attaches.push((choice(&host, photo, structure), row.photo, group));
+        }
+        for (other, structure) in row.peers {
+            peers[row.photo].push((other, structure));
+            peers[other].push((row.photo, structure));
+            let (reference, candidate) = if is_reference(photo, &pending[other]) {
+                (row.photo, other)
+            } else {
+                (other, row.photo)
             };
-            if best
-                .as_ref()
-                .is_none_or(|(current, _, _)| beats(&choice, current))
-            {
-                best = Some((choice, reference_index, candidate_index));
-            }
+            let pair = choice(&pending[reference], &pending[candidate], structure);
+            pairs.push((pair, reference, candidate));
         }
     }
-    let Some((choice, reference_index, candidate_index)) = best else {
-        return false;
+
+    let push_host = |attaches: &mut BinaryHeap<(Choice, usize, usize)>,
+                     waiting: &[bool],
+                     host: usize,
+                     group: usize| {
+        for &(other, structure) in &peers[host] {
+            if waiting[other] {
+                let join = choice(&pending[host], &pending[other], structure);
+                attaches.push((join, other, group));
+            }
+        }
     };
-    let higher = reference_index.max(candidate_index);
-    let lower = reference_index.min(candidate_index);
-    let first = pending.swap_remove(higher);
-    let second = pending.swap_remove(lower);
-    let (reference, candidate) = if first.path == choice.reference_path {
-        (first, second)
+
+    loop {
+        let attach = pop_valid(&mut attaches, |(join, photo, group)| {
+            waiting[*photo] && groups[*group].largest_path == join.reference_path
+        });
+        if let Some((join, photo, group)) = attach {
+            waiting[photo] = false;
+            let joined = &pending[photo];
+            add_similar_member(
+                &mut groups[group],
+                joined.path.clone(),
+                joined.size,
+                join.structure,
+            );
+            if groups[group].largest_path == joined.path {
+                push_host(&mut attaches, &waiting, photo, group);
+            }
+            continue;
+        }
+        let pair = pop_valid(&mut pairs, |(_, reference, candidate)| {
+            waiting[*reference] && waiting[*candidate]
+        });
+        if let Some((join, reference, candidate)) = pair {
+            waiting[reference] = false;
+            waiting[candidate] = false;
+            groups.push(similar_group(
+                pending[reference].clone(),
+                pending[candidate].clone(),
+                join.structure,
+            ));
+            push_host(&mut attaches, &waiting, reference, groups.len() - 1);
+            continue;
+        }
+        break;
+    }
+}
+
+fn pop_valid<T: Ord>(heap: &mut BinaryHeap<T>, valid: impl Fn(&T) -> bool) -> Option<T> {
+    while let Some(top) = heap.pop() {
+        if valid(&top) {
+            return Some(top);
+        }
+    }
+    None
+}
+
+/// Joining structure with the smaller file scored against the larger.
+fn pair_structure(
+    score: &impl Fn(&Path, &Path) -> Option<(u8, u8)>,
+    left: &LookalikePhoto,
+    right: &LookalikePhoto,
+) -> Option<u8> {
+    let (reference, candidate) = if is_reference(left, right) {
+        (left, right)
     } else {
-        (second, first)
+        (right, left)
     };
-    groups.push(similar_group(reference, candidate, choice.structure));
-    true
+    joining_structure(score, &candidate.path, &reference.path)
 }
 
 fn joining_structure(

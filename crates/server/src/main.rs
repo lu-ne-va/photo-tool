@@ -737,6 +737,7 @@ fn progress_json(progress: Progress, stopped: bool, finished: bool) -> Value {
         "filesSeen": progress.files_seen,
         "filesHashed": progress.files_hashed,
         "photosCompared": progress.photos_compared,
+        "photosMatched": progress.photos_matched,
         "skipped": progress.skipped,
         "stopped": stopped,
         "finished": finished,

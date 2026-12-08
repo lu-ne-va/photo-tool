@@ -151,19 +151,28 @@ fn scan_groups_recompress_as_similar_and_second_scan_uses_embedding_cache() {
     let cached = embedding_rows(&db);
     assert_eq!(cached.len(), 2, "each photo is embedded once: {cached:?}");
     assert_eq!(store.progress(first.scope_id).unwrap().photos_compared, 2);
+    assert_eq!(store.progress(first.scope_id).unwrap().photos_matched, 2);
 
     let hashed = Arc::new(AtomicU64::new(u64::MAX));
     let compared = Arc::new(AtomicU64::new(0));
+    let matched = Arc::new(AtomicU64::new(0));
     let hashed_progress = Arc::clone(&hashed);
     let compared_progress = Arc::clone(&compared);
+    let matched_progress = Arc::clone(&matched);
     let second = run_scan(&store, &root, &AtomicBool::new(false), |progress| {
         hashed_progress.store(progress.files_hashed, Ordering::SeqCst);
         compared_progress.store(progress.photos_compared, Ordering::SeqCst);
+        matched_progress.store(progress.photos_matched, Ordering::SeqCst);
     })
     .unwrap();
     assert!(!second.stopped);
     assert_eq!(hashed.load(Ordering::SeqCst), 0);
     assert_eq!(compared.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        matched.load(Ordering::SeqCst),
+        2,
+        "compare reports progress live"
+    );
     assert_eq!(
         store.progress(second.scope_id).unwrap().files_hashed,
         0,

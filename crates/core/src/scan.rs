@@ -12,8 +12,8 @@ use crate::similar::SimilarError;
 use crate::store::{Store, StoreError};
 use crate::walk::{list_files_with_skips, FileEntry, WalkError};
 use crate::{
-    color_percent, groups_from_exact, lookalike_score, photo_features, with_lookalike_matches,
-    with_name_matches, LookalikePhoto, NameCandidate, PhotoFeatures,
+    color_percent, groups_from_exact, lookalike_score, photo_features,
+    with_lookalike_matches_until, with_name_matches, LookalikePhoto, NameCandidate, PhotoFeatures,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -21,6 +21,8 @@ pub struct Progress {
     pub files_seen: u64,
     pub files_hashed: u64,
     pub photos_compared: u64,
+    /// Photos whose lookalike pairs have all been scored.
+    pub photos_matched: u64,
     pub skipped: u64,
 }
 
@@ -96,14 +98,25 @@ pub fn run_scan(
             size: photo.size,
         })
         .collect();
-    groups = with_lookalike_matches(groups, &lookalikes, |candidate, reference| {
-        let candidate = embedded.get(candidate)?;
-        let reference = embedded.get(reference)?;
-        Some((
-            lookalike_score(candidate, reference),
-            color_percent(&candidate.color, &reference.color),
-        ))
-    });
+    let matched = with_lookalike_matches_until(
+        groups,
+        &lookalikes,
+        |candidate, reference| {
+            let candidate = embedded.get(candidate)?;
+            let reference = embedded.get(reference)?;
+            Some((
+                lookalike_score(candidate, reference),
+                color_percent(&candidate.color, &reference.color),
+            ))
+        },
+        stop,
+        |photos| {
+            progress.photos_matched = photos;
+            on_progress(progress);
+        },
+    );
+    stopped |= matched.stopped;
+    groups = matched.groups;
 
     let (scope_id, members) = store.write_scan(&root, &groups, progress, stopped)?;
     if !stopped {

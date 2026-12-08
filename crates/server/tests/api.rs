@@ -245,6 +245,7 @@ fn server_binds_loopback_and_trashes_only_checked_members() {
     assert!(progress["filesSeen"].as_u64().unwrap() >= 2);
     assert!(progress.get("filesHashed").is_some());
     assert!(progress.get("photosCompared").is_some());
+    assert!(progress.get("photosMatched").is_some());
     assert!(progress.get("skipped").is_some());
     assert_eq!(progress["stopped"], json!(false));
 

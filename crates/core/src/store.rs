@@ -69,6 +69,7 @@ pub fn open_store(path: &Path) -> Result<Store, StoreError> {
             files_seen INTEGER NOT NULL DEFAULT 0,
             files_hashed INTEGER NOT NULL DEFAULT 0,
             photos_compared INTEGER NOT NULL DEFAULT 0,
+            photos_matched INTEGER NOT NULL DEFAULT 0,
             skipped INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS duplicate_group (
@@ -107,6 +108,12 @@ pub fn open_store(path: &Path) -> Result<Store, StoreError> {
     )?;
     ensure_column(&conn, "photo_embedding", "orientations", "BLOB")?;
     ensure_column(&conn, "photo_embedding", "crops", "BLOB")?;
+    ensure_column(
+        &conn,
+        "scope",
+        "photos_matched",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
 
     Ok(Store {
         conn,
@@ -330,7 +337,7 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT files_seen, files_hashed, photos_compared, skipped
+                "SELECT files_seen, files_hashed, photos_compared, photos_matched, skipped
                  FROM scope WHERE id = ?1",
                 params![scope_id],
                 |row| {
@@ -339,18 +346,20 @@ impl Store {
                         row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?,
                         row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
                     ))
                 },
             )
             .optional()
             .map_err(sqlite_error)?;
-        let Some((files_seen, files_hashed, photos_compared, skipped)) = row else {
+        let Some((files_seen, files_hashed, photos_compared, photos_matched, skipped)) = row else {
             return Err(StoreError::Sqlite(format!("unknown scope {scope_id}")));
         };
         Ok(Progress {
             files_seen: u64_from_sql(files_seen)?,
             files_hashed: u64_from_sql(files_hashed)?,
             photos_compared: u64_from_sql(photos_compared)?,
+            photos_matched: u64_from_sql(photos_matched)?,
             skipped: u64_from_sql(skipped)?,
         })
     }
@@ -460,13 +469,14 @@ impl Store {
             .execute(
                 "UPDATE scope
                  SET stopped = ?1, files_seen = ?2, files_hashed = ?3,
-                     photos_compared = ?4, skipped = ?5
-                 WHERE id = ?6",
+                     photos_compared = ?4, photos_matched = ?5, skipped = ?6
+                 WHERE id = ?7",
                 params![
                     i64::from(stopped),
                     sql_u64(progress.files_seen)?,
                     sql_u64(progress.files_hashed)?,
                     sql_u64(progress.photos_compared)?,
+                    sql_u64(progress.photos_matched)?,
                     sql_u64(progress.skipped)?,
                     scope_id,
                 ],

@@ -9,8 +9,8 @@ mod trash;
 mod walk;
 
 pub use group::{
-    file_names_match, groups_from_exact, with_lookalike_matches, with_name_matches, Group,
-    LookalikePhoto, Member, MemberKind, NameCandidate,
+    file_names_match, groups_from_exact, with_lookalike_matches, with_lookalike_matches_until,
+    with_name_matches, Group, LookalikeMatches, LookalikePhoto, Member, MemberKind, NameCandidate,
 };
 pub use hash::{group_exact, ContentHash, ExactGroup, HashError};
 pub use query::{
