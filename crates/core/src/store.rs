@@ -124,10 +124,21 @@ pub fn open_store(path: &Path) -> Result<Store, StoreError> {
         path: path.to_path_buf(),
     };
     migrate_legacy_scope(&store)?;
-    store
-        .conn
-        .execute("DELETE FROM scan WHERE stopped = 1", [])
-        .map_err(sqlite_error)?;
+    let stopped_ids: Vec<i64> = {
+        let mut stmt = store
+            .conn
+            .prepare("SELECT id FROM scan WHERE stopped = 1")
+            .map_err(sqlite_error)?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(sqlite_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_error)?;
+        ids
+    };
+    for scan_id in stopped_ids {
+        delete_scan(&store, scan_id)?;
+    }
     prune_saved_scans(&store)?;
     Ok(store)
 }

@@ -172,3 +172,50 @@ fn open_store_migrates_scope_groups_into_scan_history() {
     assert_eq!(groups[0].members.len(), 1);
     assert_eq!(groups[0].members[0].kind, MemberKind::Exact);
 }
+
+#[test]
+fn open_store_deletes_stopped_scans_and_dependent_rows() {
+    let db = TempDb::new();
+    let store = open_store(&db.path()).unwrap();
+    let stopped = insert_scan(&db.path(), "/vol/stop", "stop", 9000, true);
+    {
+        let conn = rusqlite::Connection::open(&db.path()).unwrap();
+        conn.execute(
+            "INSERT INTO duplicate_group (scan_id, largest_path, reclaimable_bytes, position)
+             VALUES (?1, '/vol/stop/a.jpg', 1, 0)",
+            params![stopped],
+        )
+        .unwrap();
+        let group_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO group_member (group_id, path, size, percent, kind, position)
+             VALUES (?1, '/vol/stop/b.jpg', 1, 0, 'exact', 0)",
+            params![group_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO folder (scan_id, parent_id, rel_path, name, resolved)
+             VALUES (?1, NULL, '', 'stop', 0)",
+            params![stopped],
+        )
+        .unwrap();
+    }
+    let thumb_dir = db.path().parent().unwrap().join(stopped.to_string());
+    fs::create_dir_all(&thumb_dir).unwrap();
+    fs::write(thumb_dir.join("1.jpg"), b"x").unwrap();
+    drop(store);
+
+    let store = open_store(&db.path()).unwrap();
+    assert!(list_saved_scans(&store).unwrap().is_empty());
+    assert!(!thumb_dir.exists());
+    drop(store);
+    let conn = rusqlite::Connection::open(&db.path()).unwrap();
+    let groups: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM duplicate_group WHERE scan_id = ?1",
+            params![stopped],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(groups, 0);
+}
