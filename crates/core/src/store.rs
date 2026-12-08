@@ -70,10 +70,21 @@ pub fn open_store(path: &Path) -> Result<Store, StoreError> {
             size INTEGER NOT NULL,
             percent INTEGER NOT NULL,
             kind TEXT NOT NULL,
-            position INTEGER NOT NULL
+            position INTEGER NOT NULL,
+            checked INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS folder (
+            id INTEGER PRIMARY KEY,
+            scope_id INTEGER NOT NULL,
+            parent_id INTEGER,
+            rel_path TEXT NOT NULL,
+            name TEXT NOT NULL,
+            resolved INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (scope_id, rel_path)
         );",
     )
     .map_err(sqlite_error)?;
+    ensure_checked_column(&conn)?;
 
     Ok(Store {
         conn,
@@ -254,6 +265,38 @@ impl Store {
         &self.path
     }
 
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn set_resolved(&self, folder_id: i64, resolved: bool) -> Result<(), StoreError> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE folder SET resolved = ?1 WHERE id = ?2",
+                params![i64::from(resolved), folder_id],
+            )
+            .map_err(sqlite_error)?;
+        if updated == 0 {
+            return Err(StoreError::Sqlite(format!("unknown folder {folder_id}")));
+        }
+        Ok(())
+    }
+
+    pub fn set_checked(&self, member_id: i64, checked: bool) -> Result<(), StoreError> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE group_member SET checked = ?1 WHERE id = ?2",
+                params![i64::from(checked), member_id],
+            )
+            .map_err(sqlite_error)?;
+        if updated == 0 {
+            return Err(StoreError::Sqlite(format!("unknown member {member_id}")));
+        }
+        Ok(())
+    }
+
     /// Stores this scan's groups for the canonical root.
     /// A finished scan replaces that scope's groups. A stopped scan stores the
     /// partial groups assembled from the files hashed so far.
@@ -409,4 +452,24 @@ fn member_kind(kind: &str) -> Result<MemberKind, StoreError> {
 
 fn sqlite_error(err: rusqlite::Error) -> StoreError {
     StoreError::Sqlite(err.to_string())
+}
+
+fn ensure_checked_column(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(group_member)")
+        .map_err(sqlite_error)?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+    if names.iter().any(|name| name == "checked") {
+        return Ok(());
+    }
+    conn.execute(
+        "ALTER TABLE group_member ADD COLUMN checked INTEGER NOT NULL DEFAULT 0",
+        [],
+    )
+    .map_err(sqlite_error)?;
+    Ok(())
 }

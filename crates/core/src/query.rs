@@ -1,0 +1,588 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, OptionalExtension};
+
+use crate::store::{Store, StoreError};
+use crate::MemberKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderTag {
+    Clear,
+    Resolved,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderNode {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub name: String,
+    pub direct_duplicate_files: u32,
+    pub tag: Option<FolderTag>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderGroupRef {
+    pub group_id: i64,
+    pub file_name: String,
+    pub files_from_folder: u32,
+    pub copy_count: u32,
+    pub thumb_member_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberView {
+    pub id: i64,
+    pub relative_path: String,
+    pub size: u64,
+    pub percent: u8,
+    pub kind: MemberKind,
+    pub checked: bool,
+    pub resolved: bool,
+    pub bar: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupDetail {
+    pub group_id: i64,
+    pub preview_member_id: i64,
+    pub members: Vec<MemberView>,
+}
+
+struct StoredFolder {
+    id: i64,
+    parent_id: Option<i64>,
+    rel_path: String,
+    name: String,
+    resolved: bool,
+}
+
+struct StoredMember {
+    id: i64,
+    path: String,
+    size: u64,
+    percent: u8,
+    kind: MemberKind,
+    checked: bool,
+}
+
+pub fn folder_tree(store: &Store, scope_id: i64) -> Result<Vec<FolderNode>, StoreError> {
+    let root = scope_root(store, scope_id)?;
+    let dirs = collect_dirs(&root)?;
+    sync_folders(store, scope_id, &root, &dirs)?;
+    let folders = load_folders(store, scope_id)?;
+    let counts = direct_counts(store, scope_id, &root)?;
+    let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
+    for folder in &folders {
+        if let Some(parent_id) = folder.parent_id {
+            children.entry(parent_id).or_default().push(folder.id);
+        }
+    }
+    let by_id: HashMap<i64, &StoredFolder> =
+        folders.iter().map(|folder| (folder.id, folder)).collect();
+    let mut has_duplicate = HashMap::new();
+    for folder in &folders {
+        subtree_has_duplicate(folder.id, &by_id, &counts, &children, &mut has_duplicate);
+    }
+
+    let mut nodes = Vec::with_capacity(folders.len());
+    for folder in folders {
+        let direct = counts.get(&folder.rel_path).copied().unwrap_or(0);
+        let tag = if folder.resolved {
+            Some(FolderTag::Resolved)
+        } else if !has_duplicate.get(&folder.id).copied().unwrap_or(false) {
+            Some(FolderTag::Clear)
+        } else {
+            None
+        };
+        nodes.push(FolderNode {
+            id: folder.id,
+            parent_id: folder.parent_id,
+            name: folder.name,
+            direct_duplicate_files: direct,
+            tag,
+        });
+    }
+    Ok(nodes)
+}
+
+pub fn groups_for_folder(store: &Store, folder_id: i64) -> Result<Vec<FolderGroupRef>, StoreError> {
+    let (scope_id, rel_path) = folder_location(store, folder_id)?;
+    let root = scope_root(store, scope_id)?;
+    let conn = store.connection();
+    let mut stmt = conn
+        .prepare(
+            "SELECT g.id, m.id, m.path
+             FROM duplicate_group g
+             JOIN group_member m ON m.group_id = g.id
+             WHERE g.scope_id = ?1
+             ORDER BY g.reclaimable_bytes DESC, g.position ASC, m.position ASC",
+        )
+        .map_err(sqlite_error)?;
+    let rows = stmt
+        .query_map(params![scope_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+
+    let mut order = Vec::new();
+    let mut groups: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
+    for (group_id, member_id, path) in rows {
+        if !groups.contains_key(&group_id) {
+            order.push(group_id);
+        }
+        groups.entry(group_id).or_default().push((member_id, path));
+    }
+
+    let mut refs = Vec::new();
+    for group_id in order {
+        let members = &groups[&group_id];
+        let mut from_folder: Vec<(i64, String)> = members
+            .iter()
+            .filter(|(_, path)| {
+                parent_rel(&root, Path::new(path)).as_deref() == Some(rel_path.as_str())
+            })
+            .cloned()
+            .collect();
+        if from_folder.is_empty() {
+            continue;
+        }
+        from_folder.sort_by(|left, right| {
+            file_name(&left.1)
+                .cmp(&file_name(&right.1))
+                .then(left.0.cmp(&right.0))
+        });
+        let (thumb_member_id, path) = from_folder[0].clone();
+        refs.push(FolderGroupRef {
+            group_id,
+            file_name: file_name(&path),
+            files_from_folder: u32_from_usize(from_folder.len())?,
+            copy_count: u32_from_usize(members.len())?,
+            thumb_member_id,
+        });
+    }
+    Ok(refs)
+}
+
+pub fn group_detail(store: &Store, group_id: i64) -> Result<GroupDetail, StoreError> {
+    let conn = store.connection();
+    let header = conn
+        .query_row(
+            "SELECT g.scope_id, g.largest_path, s.root
+             FROM duplicate_group g
+             JOIN scope s ON s.id = g.scope_id
+             WHERE g.id = ?1",
+            params![group_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sqlite_error)?;
+    let Some((scope_id, largest_path, root)) = header else {
+        return Err(StoreError::Sqlite(format!("unknown group {group_id}")));
+    };
+    let root = PathBuf::from(root);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, path, size, percent, kind, checked
+             FROM group_member
+             WHERE group_id = ?1",
+        )
+        .map_err(sqlite_error)?;
+    let mut members = stmt
+        .query_map(params![group_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+    if members.is_empty() {
+        return Err(StoreError::Sqlite(format!(
+            "group {group_id} has no members"
+        )));
+    }
+
+    let resolved = resolved_folders(store, scope_id)?;
+    let mut stored = Vec::with_capacity(members.len());
+    for (id, path, size, percent, kind, checked) in members.drain(..) {
+        stored.push(StoredMember {
+            id,
+            path,
+            size: u64_from_sql(size)?,
+            percent: u8::try_from(percent)
+                .map_err(|_| StoreError::Sqlite("member percent is out of range".to_string()))?,
+            kind: member_kind(&kind)?,
+            checked: checked != 0,
+        });
+    }
+    stored.sort_by(|left, right| {
+        right
+            .percent
+            .cmp(&left.percent)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+
+    let bars = bar_indexes(&root, &stored)?;
+    let preview_member_id = preview_member(&stored, &largest_path);
+    let views = stored
+        .iter()
+        .map(|member| {
+            let relative_path = relative_to_root(&root, Path::new(&member.path));
+            let parent = parent_rel(&root, Path::new(&member.path)).unwrap_or_default();
+            MemberView {
+                id: member.id,
+                relative_path,
+                size: member.size,
+                percent: member.percent,
+                kind: member.kind,
+                checked: member.checked,
+                resolved: resolved.get(&parent).copied().unwrap_or(false),
+                bar: bars.get(&parent).copied(),
+            }
+        })
+        .collect();
+
+    Ok(GroupDetail {
+        group_id,
+        preview_member_id,
+        members: views,
+    })
+}
+
+fn sync_folders(
+    store: &Store,
+    scope_id: i64,
+    root: &Path,
+    dirs: &[PathBuf],
+) -> Result<(), StoreError> {
+    let conn = store.connection();
+    let mut seen = HashSet::new();
+    for dir in dirs {
+        let rel_path = relative_to_root(root, dir);
+        let name = folder_name(root, &rel_path);
+        seen.insert(rel_path.clone());
+        conn.execute(
+            "INSERT INTO folder (scope_id, rel_path, name, resolved)
+             VALUES (?1, ?2, ?3, 0)
+             ON CONFLICT(scope_id, rel_path) DO UPDATE SET name = excluded.name",
+            params![scope_id, rel_path, name],
+        )
+        .map_err(sqlite_error)?;
+    }
+
+    let mut stmt = conn
+        .prepare("SELECT id, rel_path FROM folder WHERE scope_id = ?1")
+        .map_err(sqlite_error)?;
+    let existing = stmt
+        .query_map(params![scope_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+
+    let mut ids = HashMap::new();
+    for (id, rel_path) in existing {
+        if !seen.contains(&rel_path) {
+            conn.execute("DELETE FROM folder WHERE id = ?1", params![id])
+                .map_err(sqlite_error)?;
+            continue;
+        }
+        ids.insert(rel_path, id);
+    }
+
+    for (rel_path, id) in &ids {
+        let parent_id = parent_key(rel_path)
+            .and_then(|parent| ids.get(parent))
+            .copied();
+        conn.execute(
+            "UPDATE folder SET parent_id = ?1 WHERE id = ?2",
+            params![parent_id, id],
+        )
+        .map_err(sqlite_error)?;
+    }
+    Ok(())
+}
+
+fn load_folders(store: &Store, scope_id: i64) -> Result<Vec<StoredFolder>, StoreError> {
+    let conn = store.connection();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, parent_id, rel_path, name, resolved
+             FROM folder
+             WHERE scope_id = ?1
+             ORDER BY rel_path ASC",
+        )
+        .map_err(sqlite_error)?;
+    let folders = stmt
+        .query_map(params![scope_id], |row| {
+            Ok(StoredFolder {
+                id: row.get(0)?,
+                parent_id: row.get(1)?,
+                rel_path: row.get(2)?,
+                name: row.get(3)?,
+                resolved: row.get::<_, i64>(4)? != 0,
+            })
+        })
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+    Ok(folders)
+}
+
+fn direct_counts(
+    store: &Store,
+    scope_id: i64,
+    root: &Path,
+) -> Result<HashMap<String, u32>, StoreError> {
+    let conn = store.connection();
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.path
+             FROM group_member m
+             JOIN duplicate_group g ON g.id = m.group_id
+             WHERE g.scope_id = ?1",
+        )
+        .map_err(sqlite_error)?;
+    let paths = stmt
+        .query_map(params![scope_id], |row| row.get::<_, String>(0))
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    for path in paths {
+        let Some(parent) = parent_rel(root, Path::new(&path)) else {
+            continue;
+        };
+        let count = counts.entry(parent).or_insert(0);
+        *count = count.checked_add(1).ok_or_else(|| {
+            StoreError::Sqlite("duplicate file count does not fit in u32".to_string())
+        })?;
+    }
+    Ok(counts)
+}
+
+fn subtree_has_duplicate(
+    id: i64,
+    folders: &HashMap<i64, &StoredFolder>,
+    counts: &HashMap<String, u32>,
+    children: &HashMap<i64, Vec<i64>>,
+    memo: &mut HashMap<i64, bool>,
+) -> bool {
+    if let Some(known) = memo.get(&id) {
+        return *known;
+    }
+    let Some(folder) = folders.get(&id) else {
+        return false;
+    };
+    let mut found = counts.get(&folder.rel_path).copied().unwrap_or(0) > 0;
+    if let Some(kids) = children.get(&id) {
+        for child in kids {
+            if subtree_has_duplicate(*child, folders, counts, children, memo) {
+                found = true;
+            }
+        }
+    }
+    memo.insert(id, found);
+    found
+}
+
+fn folder_location(store: &Store, folder_id: i64) -> Result<(i64, String), StoreError> {
+    let row = store
+        .connection()
+        .query_row(
+            "SELECT scope_id, rel_path FROM folder WHERE id = ?1",
+            params![folder_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(sqlite_error)?;
+    row.ok_or_else(|| StoreError::Sqlite(format!("unknown folder {folder_id}")))
+}
+
+fn scope_root(store: &Store, scope_id: i64) -> Result<PathBuf, StoreError> {
+    let root = store
+        .connection()
+        .query_row(
+            "SELECT root FROM scope WHERE id = ?1",
+            params![scope_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sqlite_error)?;
+    root.map(PathBuf::from)
+        .ok_or_else(|| StoreError::Sqlite(format!("unknown scope {scope_id}")))
+}
+
+fn resolved_folders(store: &Store, scope_id: i64) -> Result<HashMap<String, bool>, StoreError> {
+    let conn = store.connection();
+    let mut stmt = conn
+        .prepare("SELECT rel_path, resolved FROM folder WHERE scope_id = ?1")
+        .map_err(sqlite_error)?;
+    let rows = stmt
+        .query_map(params![scope_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+        })
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+    Ok(rows.into_iter().collect())
+}
+
+fn collect_dirs(root: &Path) -> Result<Vec<PathBuf>, StoreError> {
+    let mut dirs = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        dirs.push(dir.clone());
+        let entries = fs::read_dir(&dir).map_err(|err| StoreError::Io {
+            path: dir.clone(),
+            message: err.to_string(),
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|err| StoreError::Io {
+                path: dir.clone(),
+                message: err.to_string(),
+            })?;
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|err| StoreError::Io {
+                path: path.clone(),
+                message: err.to_string(),
+            })?;
+            if file_type.is_symlink() || !file_type.is_dir() {
+                continue;
+            }
+            stack.push(path);
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+fn preview_member(members: &[StoredMember], largest_path: &str) -> i64 {
+    let mut best = &members[0];
+    for member in members.iter().skip(1) {
+        let larger = member.size > best.size;
+        let same_size = member.size == best.size;
+        let matches_largest = member.path == largest_path && best.path != largest_path;
+        let smaller_path = member.path < best.path && best.path != largest_path;
+        if larger || (same_size && (matches_largest || smaller_path)) {
+            best = member;
+        }
+    }
+    best.id
+}
+
+fn bar_indexes(root: &Path, members: &[StoredMember]) -> Result<HashMap<String, u8>, StoreError> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for member in members {
+        let Some(parent) = parent_rel(root, Path::new(&member.path)) else {
+            continue;
+        };
+        *counts.entry(parent).or_insert(0) += 1;
+    }
+    let mut folders: Vec<String> = counts
+        .into_iter()
+        .filter(|(_, count)| *count >= 2)
+        .map(|(path, _)| path)
+        .collect();
+    folders.sort();
+    let mut indexes = HashMap::new();
+    for (index, path) in folders.into_iter().enumerate() {
+        let index = u8::try_from(index)
+            .map_err(|_| StoreError::Sqlite("folder bar index does not fit in u8".to_string()))?;
+        indexes.insert(path, index);
+    }
+    Ok(indexes)
+}
+
+fn folder_name(root: &Path, rel_path: &str) -> String {
+    if rel_path.is_empty() {
+        return root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+    }
+    Path::new(rel_path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| rel_path.to_string())
+}
+
+fn parent_key(rel_path: &str) -> Option<&str> {
+    if rel_path.is_empty() {
+        None
+    } else {
+        match rel_path.rfind('/') {
+            Some(index) => Some(&rel_path[..index]),
+            None => Some(""),
+        }
+    }
+}
+
+fn parent_rel(root: &Path, path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    if parent == root || parent.starts_with(root) {
+        Some(relative_to_root(root, parent))
+    } else {
+        None
+    }
+}
+
+fn relative_to_root(root: &Path, path: &Path) -> String {
+    if path == root {
+        return String::new();
+    }
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn file_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn u32_from_usize(value: usize) -> Result<u32, StoreError> {
+    u32::try_from(value).map_err(|_| StoreError::Sqlite("count does not fit in u32".to_string()))
+}
+
+fn u64_from_sql(value: i64) -> Result<u64, StoreError> {
+    u64::try_from(value).map_err(|_| StoreError::Sqlite("stored integer is negative".to_string()))
+}
+
+fn member_kind(kind: &str) -> Result<MemberKind, StoreError> {
+    match kind {
+        "exact" => Ok(MemberKind::Exact),
+        "similar" => Ok(MemberKind::Similar),
+        _ => Err(StoreError::Sqlite(format!("unknown member kind {kind}"))),
+    }
+}
+
+fn sqlite_error(err: rusqlite::Error) -> StoreError {
+    StoreError::Sqlite(err.to_string())
+}
