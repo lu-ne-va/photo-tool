@@ -10,6 +10,12 @@ export function formatContentCreated(value: string) {
   }).format(date)
 }
 
+export function memberFacts(member: { size: number; percent: number; kind: string }) {
+  const size = formatSize(member.size)
+  if (member.kind === "name") return `${size} · name`
+  return `${size} · ${member.percent}% · ${member.kind}`
+}
+
 export function formatSize(size: number) {
   if (size >= 1_000_000) {
     const mb = size / 1_000_000

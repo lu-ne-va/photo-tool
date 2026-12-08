@@ -170,6 +170,22 @@ test("a failed picture stays open when its message is clicked", () => {
   expect(screen.getByText("Generated")).toBeInTheDocument()
 })
 
+test("a name match shows the size and name without a percent", () => {
+  render(
+    <MemberLightbox
+      members={[
+        { id: 9, relativePath: "photo-1(copy).jpg", size: 1200000, percent: 0, kind: "name", checked: false, resolved: false, bar: null, contentCreated: null },
+      ]}
+      openMemberId={9}
+      onOpenMemberId={() => {}}
+      onToggle={() => {}}
+      onClose={() => {}}
+    />,
+  )
+  expect(screen.getByText("1.2 MB · name")).toBeInTheDocument()
+  expect(screen.queryByText(/0%/)).not.toBeInTheDocument()
+})
+
 test("clicking a disabled arrow does not close the dialog", () => {
   const { unmount } = render(<Harness />)
   const previous = screen.getByRole("button", { name: "Previous copy" })

@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
-import { formatContentCreated, formatSize } from "../format"
+import { formatContentCreated, memberFacts } from "../format"
 import { isPhotoPath, showsGeneratedPreview } from "../photos"
 import type { Member } from "./GroupDetail"
 
@@ -106,9 +106,7 @@ export function MemberLightbox({ members, openMemberId, onOpenMemberId, onToggle
               <DialogTitle className={member.resolved ? "resolved" : "text-white"}>{member.relativePath}</DialogTitle>
               {member.resolved && <span>Resolved</span>}
             </span>
-            <span>
-              {formatSize(member.size)} · {member.percent}% · {member.kind}
-            </span>
+            <span>{memberFacts(member)}</span>
             {member.contentCreated && <span>{formatContentCreated(member.contentCreated)}</span>}
             <span>{index + 1} of {members.length}</span>
           </div>
