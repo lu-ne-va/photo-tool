@@ -1,6 +1,6 @@
 use core::{
-    folder_tree, group_detail, groups_for_folder, open_store, rename_member, run_scan, FolderNode,
-    FolderTag, MatchOptions, Store,
+    files_for_folder, folder_tree, group_detail, groups_for_folder, open_store, rename_member,
+    run_scan, FolderNode, FolderTag, MatchOptions, Store,
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
@@ -189,6 +189,23 @@ fn one_middle_row_when_two_files_from_the_folder_share_a_group() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].files_from_folder, 2);
     assert!(rows[0].copy_count >= 2);
+}
+
+#[test]
+fn folder_files_include_a_loose_file_and_group_membership() {
+    let lib = library("folder-files");
+    let loose = lib._dir.path("library").join("2019").join("january").join("only.jpg");
+    std::fs::write(&loose, b"loose").unwrap();
+    let files = files_for_folder(&lib.store, lib.january_id).unwrap();
+    let lone = files.iter().find(|file| file.name == "only.jpg").unwrap();
+    assert_eq!(lone.relative_path, "2019/january/only.jpg");
+    assert_eq!(lone.member_id, None);
+    assert_eq!(lone.group_id, None);
+    assert_eq!(lone.group_copy_count, None);
+    let grouped: Vec<_> = files.iter().filter(|file| file.group_id.is_some()).collect();
+    assert!(grouped.len() >= 2);
+    assert!(grouped.iter().all(|file| file.group_copy_count.unwrap() >= 2));
+    assert!(files.iter().all(|file| !file.relative_path.contains("backup")));
 }
 
 #[test]

@@ -15,8 +15,8 @@ pub use group::{
 };
 pub use hash::{group_exact, ContentHash, ExactGroup, HashError};
 pub use query::{
-    folder_tree, group_detail, groups_for_folder, FolderGroupRef, FolderNode, FolderTag,
-    GroupDetail, MemberView,
+    files_for_folder, folder_tree, group_detail, groups_for_folder, FolderFile, FolderGroupRef,
+    FolderNode, FolderTag, GroupDetail, MemberView,
 };
 pub use rename::{rename_member, RenameError};
 pub use scan::{

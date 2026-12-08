@@ -26,6 +26,16 @@ pub struct FolderNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderFile {
+    pub name: String,
+    pub relative_path: String,
+    pub content_created: Option<String>,
+    pub member_id: Option<i64>,
+    pub group_id: Option<i64>,
+    pub group_copy_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderGroupRef {
     pub group_id: i64,
     pub file_name: String,
@@ -181,6 +191,84 @@ pub fn groups_for_folder(store: &Store, folder_id: i64) -> Result<Vec<FolderGrou
         });
     }
     Ok(refs)
+}
+
+pub fn files_for_folder(store: &Store, folder_id: i64) -> Result<Vec<FolderFile>, StoreError> {
+    let (scan_id, rel_path) = folder_location(store, folder_id)?;
+    let root = scan_root(store, scan_id)?;
+    let dir = if rel_path.is_empty() {
+        root.clone()
+    } else {
+        root.join(&rel_path)
+    };
+    let mut membership = HashMap::<String, (i64, i64, u32)>::new();
+    let conn = store.connection();
+    let mut stmt = conn
+        .prepare(
+            "SELECT g.id, m.id, m.path,
+                    (SELECT COUNT(*) FROM group_member c WHERE c.group_id = g.id)
+             FROM duplicate_group g
+             JOIN group_member m ON m.group_id = g.id
+             WHERE g.scan_id = ?1",
+        )
+        .map_err(sqlite_error)?;
+    let rows = stmt
+        .query_map(params![scan_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(sqlite_error)?;
+    for row in rows {
+        let (group_id, member_id, path, count) = row.map_err(sqlite_error)?;
+        let absolute = PathBuf::from(&path);
+        if parent_rel(&root, &absolute).as_deref() != Some(rel_path.as_str()) {
+            continue;
+        }
+        membership.insert(
+            path,
+            (group_id, member_id, u32_from_usize(count as usize)?),
+        );
+    }
+    let entries = fs::read_dir(&dir).map_err(|err| StoreError::Io {
+        path: dir.clone(),
+        message: err.to_string(),
+    })?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| StoreError::Io {
+            path: dir.clone(),
+            message: err.to_string(),
+        })?;
+        let file_type = entry.file_type().map_err(|err| StoreError::Io {
+            path: entry.path(),
+            message: err.to_string(),
+        })?;
+        if !file_type.is_file() || file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let relative_path = relative_to_root(&root, &path);
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let key = path.to_string_lossy().into_owned();
+        let joined = membership.get(&key).copied();
+        files.push(FolderFile {
+            name,
+            relative_path,
+            content_created: content_created(&path),
+            member_id: joined.map(|(_, member_id, _)| member_id),
+            group_id: joined.map(|(group_id, _, _)| group_id),
+            group_copy_count: joined.map(|(_, _, count)| count),
+        });
+    }
+    files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    Ok(files)
 }
 
 pub fn group_detail(store: &Store, group_id: i64) -> Result<GroupDetail, StoreError> {
