@@ -29,6 +29,7 @@ fn file_names_match_contains_a_longer_stem() {
     assert!(!file_names_match("photo.jpg", "photograph.jpg"));
     assert!(!file_names_match("img.jpg", "img-354.jpg"));
     assert!(!file_names_match("Café.jpg", "Cafe.jpg"));
+    assert!(!file_names_match("фото.jpg", "фото-001.jpg"));
 }
 
 #[test]
@@ -65,4 +66,36 @@ fn with_name_matches_chains_copies_and_keeps_exact_bytes() {
     assert_eq!(copy.percent, 0);
     assert!(merged[0].members.iter().filter(|member| member.kind == MemberKind::Exact).all(|member| member.percent == 100));
     assert_eq!(merged[0].members.iter().filter(|member| member.kind == MemberKind::Exact).count(), 2);
+}
+
+#[test]
+fn one_exact_group_can_bridge_two_name_clusters() {
+    let exact = groups_from_exact(vec![
+        ExactGroup {
+            hash: ContentHash("vacation-bytes".to_string()),
+            size: 1000,
+            paths: vec![
+                PathBuf::from("p/vacation.jpg"),
+                PathBuf::from("q/vacation.jpg"),
+            ],
+        },
+        ExactGroup {
+            hash: ContentHash("mixed-bytes".to_string()),
+            size: 800,
+            paths: vec![
+                PathBuf::from("p/vacation(1).jpg"),
+                PathBuf::from("p/beach.jpg"),
+            ],
+        },
+    ]);
+    let photos = vec![
+        NameCandidate { path: PathBuf::from("p/vacation.jpg"), size: 1000 },
+        NameCandidate { path: PathBuf::from("q/vacation.jpg"), size: 1000 },
+        NameCandidate { path: PathBuf::from("p/vacation(1).jpg"), size: 800 },
+        NameCandidate { path: PathBuf::from("p/beach.jpg"), size: 800 },
+        NameCandidate { path: PathBuf::from("p/beach(1).jpg"), size: 500 },
+    ];
+    let groups = with_name_matches(exact, &photos);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].members.len(), 5);
 }

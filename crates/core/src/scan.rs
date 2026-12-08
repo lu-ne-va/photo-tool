@@ -67,7 +67,7 @@ pub fn run_scan(
         readable.clone()
     };
     let exact = exact_groups_from_hashes(&exact_files);
-    let photos: Vec<NameCandidate> = readable
+    let photos: Vec<NameCandidate> = exact_files
         .iter()
         .filter(|(file, _)| is_photo(&file.path))
         .map(|(file, _)| NameCandidate {

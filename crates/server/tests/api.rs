@@ -284,7 +284,7 @@ fn server_binds_loopback_and_trashes_only_checked_members() {
     let (thumb_status, thumb) =
         exchange(addr, "GET", &format!("/api/members/{member_a}/thumb"), None);
     assert_eq!(thumb_status, 200);
-    assert_eq!(&thumb[..2], &[0xFF, 0xD8]);
+    assert_eq!(thumb, fs::read(server.root.join("copies/a.jpg")).unwrap());
 
     post_ok(
         addr,

@@ -54,18 +54,6 @@ export default function App() {
 
   useEffect(() => {
     alive.current = true
-    void (async () => {
-      try {
-        const response = await fetch("/api/settings")
-        if (!alive.current || !response.ok) return
-        const settings = (await response.json()) as { lastRoot: string | null }
-        if (!alive.current || !settings.lastRoot) return
-        setRoot(settings.lastRoot)
-        await beginScan(settings.lastRoot)
-      } catch {
-        if (alive.current) setError("Could not load the last folder")
-      }
-    })()
     return () => {
       alive.current = false
     }
@@ -251,6 +239,31 @@ export default function App() {
     setFolders((await foldersResponse.json()) as Folder[])
   }
 
+  async function renameMember(memberId: number, name: string) {
+    const response = await fetch(`/api/members/${memberId}/name`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    })
+    if (!response.ok) {
+      const body = (await response.json().catch(() => null)) as { message?: string } | null
+      throw new Error(body?.message ?? "Could not rename")
+    }
+    const body = (await response.json()) as { relativePath: string }
+    setDetail((current) =>
+      current && {
+        ...current,
+        members: current.members.map((member) =>
+          member.id === memberId ? { ...member, relativePath: body.relativePath } : member,
+        ),
+      },
+    )
+    if (selectedFolderId !== null) {
+      const groupsResponse = await fetch(`/api/folders/${selectedFolderId}/groups`)
+      if (groupsResponse.ok) setGroups(((await groupsResponse.json()) as WireGroup[]).map(toGroupRow))
+    }
+  }
+
   async function toggleMember(memberId: number, checked: boolean) {
     setDetail((current) =>
       current && {
@@ -311,7 +324,7 @@ export default function App() {
   const byteCount = checked.reduce((sum, member) => sum + member.size, 0)
 
   return (
-    <main className="flex min-h-screen flex-col gap-4 p-4">
+    <main className="flex min-h-screen flex-col gap-4 p-4 min-[1200px]:h-screen min-[1200px]:overflow-hidden">
       <div className="flex flex-wrap items-center gap-3">
         <button
           type="button"
@@ -352,26 +365,31 @@ export default function App() {
         />
       )}
       {showPanes && (
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-[16rem_20rem_minmax(0,1fr)]">
-          <section aria-label="Folders">
-            <h2 className="mb-2 text-sm font-medium">Folders</h2>
-            <FolderTree folders={folders} selectedId={selectedFolderId} onSelect={(id) => { void selectFolder(id) }} />
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-[16rem_20rem_minmax(0,1fr)] min-[1200px]:overflow-hidden">
+          <section aria-label="Folders" className="flex min-h-0 flex-col min-[1200px]:overflow-hidden">
+            <h2 className="mb-2 shrink-0 text-sm font-medium">Folders</h2>
+            <div className="min-[1200px]:min-h-0 min-[1200px]:flex-1 min-[1200px]:overflow-y-auto">
+              <FolderTree folders={folders} selectedId={selectedFolderId} onSelect={(id) => { void selectFolder(id) }} />
+            </div>
           </section>
-          <section aria-label="Groups">
-            <h2 className="mb-2 text-sm font-medium">Groups</h2>
-            <GroupList
-              groups={groups}
-              selectedId={selectedGroupId}
-              onSelect={(id) => { void selectGroup(id) }}
-              onResolve={() => { void markResolved() }}
-            />
+          <section aria-label="Groups" className="flex min-h-0 flex-col min-[1200px]:overflow-hidden">
+            <h2 className="mb-2 shrink-0 text-sm font-medium">Groups</h2>
+            <div className="min-[1200px]:min-h-0 min-[1200px]:flex-1 min-[1200px]:overflow-y-auto">
+              <GroupList
+                groups={groups}
+                selectedId={selectedGroupId}
+                onSelect={(id) => { void selectGroup(id) }}
+                onResolve={() => { void markResolved() }}
+              />
+            </div>
           </section>
-          <section aria-label="Group">
+          <section aria-label="Group" className="min-h-0 min-[1200px]:overflow-y-auto">
             {detail && previewMemberId !== null ? (
               <GroupDetail
                 detail={detail}
                 onToggle={(memberId, checkedMember) => { void toggleMember(memberId, checkedMember) }}
                 onDelete={() => setDialogOpen(true)}
+                onRename={(memberId, name) => renameMember(memberId, name)}
               />
             ) : (
               <p className="text-sm text-muted-foreground">Select a folder, then a group.</p>

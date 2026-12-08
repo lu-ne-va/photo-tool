@@ -31,15 +31,24 @@ pub fn file_names_match(left: &str, right: &str) -> bool {
     if left.is_empty() || right.is_empty() {
         return false;
     }
+    stems_match(&left, &right)
+}
+
+fn stems_match(left: &str, right: &str) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
     if left == right {
         return true;
     }
-    let (shorter, longer) = if left.len() <= right.len() {
-        (left.as_str(), right.as_str())
+    let left_len = left.chars().count();
+    let right_len = right.chars().count();
+    let (shorter, shorter_len, longer, longer_len) = if left_len <= right_len {
+        (left, left_len, right, right_len)
     } else {
-        (right.as_str(), left.as_str())
+        (right, right_len, left, left_len)
     };
-    longer.contains(shorter) && shorter.len() > longer.len() - shorter.len()
+    shorter_len > longer_len - shorter_len && longer.contains(shorter)
 }
 
 fn name_stem(path: &str) -> String {
@@ -60,14 +69,32 @@ pub struct NameCandidate {
 }
 
 pub fn with_name_matches(groups: Vec<Group>, photos: &[NameCandidate]) -> Vec<Group> {
+    let stems: Vec<String> = photos
+        .iter()
+        .map(|photo| name_stem(&photo.path.to_string_lossy()))
+        .collect();
     let mut parent: Vec<usize> = (0..photos.len()).collect();
     for left in 0..photos.len() {
         for right in (left + 1)..photos.len() {
-            if file_names_match(
-                &photos[left].path.to_string_lossy(),
-                &photos[right].path.to_string_lossy(),
-            ) {
+            if stems_match(&stems[left], &stems[right]) {
                 union(&mut parent, left, right);
+            }
+        }
+    }
+    let photo_at: HashMap<&Path, usize> = photos
+        .iter()
+        .enumerate()
+        .map(|(index, photo)| (photo.path.as_path(), index))
+        .collect();
+    for group in &groups {
+        let mut anchor = None;
+        for member in &group.members {
+            if let Some(&index) = photo_at.get(member.path.as_path()) {
+                if let Some(start) = anchor {
+                    union(&mut parent, start, index);
+                } else {
+                    anchor = Some(index);
+                }
             }
         }
     }

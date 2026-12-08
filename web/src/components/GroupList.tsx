@@ -18,7 +18,7 @@ type GroupListProps = {
 
 export function GroupList({ groups, selectedId, onSelect, onResolve }: GroupListProps) {
   return (
-    <div className="flex h-full flex-col gap-3">
+    <div className="flex flex-col gap-3">
       <ul className="m-0 flex list-none flex-col gap-2 p-0">
         {groups.map((group) => (
           <li key={group.id}>

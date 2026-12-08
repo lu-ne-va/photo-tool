@@ -430,6 +430,36 @@ fn stopped_rescan_does_not_republish_cached_exact_groups() {
 }
 
 #[test]
+fn stopped_rescan_does_not_relabel_cached_copies_as_name_matches() {
+    let dir = TempDir::new("stop-name");
+    let root = dir.path("root");
+    fs::create_dir_all(&root).unwrap();
+    let image = photo();
+    save_jpeg(&image, &root.join("photo.jpg"), 90);
+    save_jpeg(&image, &root.join("photo copy.jpg"), 90);
+    let store = open_store(&dir.path("cache.sqlite")).unwrap();
+
+    let finished = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    assert!(has_exact_pair(
+        &store.groups(finished.scope_id).unwrap(),
+        "photo.jpg"
+    ));
+
+    let stop = AtomicBool::new(false);
+    let outcome = run_scan(&store, &root, &stop, |progress| {
+        if progress.files_seen >= 2 {
+            stop.store(true, Ordering::SeqCst);
+        }
+    })
+    .unwrap();
+    assert!(outcome.stopped);
+    assert!(
+        store.groups(outcome.scope_id).unwrap().is_empty(),
+        "a stopped rescan published the cached copies as a name group"
+    );
+}
+
+#[test]
 fn stop_keeps_the_pair_already_hashed_and_leaves_every_file_on_disk() {
     let dir = TempDir::new("stop");
     let root = dir.path("root");

@@ -1,6 +1,6 @@
 use core::{
-    folder_tree, group_detail, groups_for_folder, open_store, run_scan, FolderNode, FolderTag,
-    Store,
+    folder_tree, group_detail, groups_for_folder, open_store, rename_member, run_scan, FolderNode,
+    FolderTag, Store,
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
@@ -145,6 +145,30 @@ fn resolved_stays_when_duplicates_remain() {
 }
 
 #[test]
+fn resolved_does_not_carry_to_the_next_scan() {
+    let lib = library("resolved-next");
+    lib.store.set_resolved(lib.backup_id, true).unwrap();
+    let outcome = run_scan(
+        &lib.store,
+        &lib._dir.path("library"),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert!(!outcome.stopped);
+    let nodes = folder_tree(&lib.store, outcome.scope_id).unwrap();
+    assert_eq!(tag(&nodes, "backup"), None);
+    let detail = group_detail(
+        &lib.store,
+        groups_for_folder(&lib.store, id_named(&nodes, "january"))
+            .unwrap()[0]
+            .group_id,
+    )
+    .unwrap();
+    assert!(detail.members.iter().all(|member| !member.resolved));
+}
+
+#[test]
 fn one_middle_row_when_two_files_from_the_folder_share_a_group() {
     let lib = library("middle");
     let rows = groups_for_folder(&lib.store, lib.january_id).unwrap();
@@ -173,6 +197,30 @@ fn bars_mark_only_folders_with_two_or_more_files_and_members_sort_by_percent() {
         .iter()
         .filter(|member| member.relative_path.starts_with("backup/"))
         .all(|member| member.bar.is_none()));
+}
+
+#[test]
+fn a_renamed_copy_keeps_its_new_name_when_the_group_is_opened_from_the_other_folder() {
+    let lib = library("rename");
+    let detail = group_detail(&lib.store, lib.group_id).unwrap();
+    let january = detail
+        .members
+        .iter()
+        .find(|member| member.relative_path == "2019/january/photo.jpg")
+        .unwrap();
+    let relative = rename_member(&lib.store, january.id, " sunrise ").unwrap();
+    assert_eq!(relative, "2019/january/sunrise.jpg");
+    assert!(rename_member(&lib.store, january.id, "photo-b").is_err());
+    let from_backup = groups_for_folder(&lib.store, lib.backup_id).unwrap();
+    let again = group_detail(&lib.store, from_backup[0].group_id).unwrap();
+    assert!(again
+        .members
+        .iter()
+        .any(|member| member.relative_path == "2019/january/sunrise.jpg"));
+    assert!(again
+        .members
+        .iter()
+        .any(|member| member.relative_path == "backup/photo.jpg"));
 }
 
 #[test]

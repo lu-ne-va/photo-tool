@@ -23,7 +23,7 @@ test("a stale groups response does not replace the groups for the later folder",
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
-      if (url.endsWith("/api/settings")) return json({ lastRoot: "/photos" })
+      if (url.endsWith("/api/pick-folder") && init?.method === "POST") return json({ path: "/photos" })
       if (url.endsWith("/api/scans") && init?.method === "POST") return json({ scopeId: 7 })
       if (url.endsWith("/api/scans/7")) return json(progress)
       if (url.endsWith("/api/scopes/7/folders")) return json(folders)
@@ -37,6 +37,7 @@ test("a stale groups response does not replace the groups for the later folder",
 
   const user = userEvent.setup()
   mountApp(<App />)
+  await user.click(screen.getByRole("button", { name: "Choose folder" }))
   await user.click(await screen.findByRole("button", { name: /january/ }))
   await user.click(screen.getByRole("button", { name: /backup/ }))
   expect(await screen.findByText("backup.jpg")).toBeInTheDocument()
@@ -54,7 +55,7 @@ test("a failed groups response clears the previous folder's groups", async () =>
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
-      if (url.endsWith("/api/settings")) return json({ lastRoot: "/photos" })
+      if (url.endsWith("/api/pick-folder") && init?.method === "POST") return json({ path: "/photos" })
       if (url.endsWith("/api/scans") && init?.method === "POST") return json({ scopeId: 7 })
       if (url.endsWith("/api/scans/7")) return json(progress)
       if (url.endsWith("/api/scopes/7/folders")) return json(folders)
@@ -66,6 +67,7 @@ test("a failed groups response clears the previous folder's groups", async () =>
 
   const user = userEvent.setup()
   mountApp(<App />)
+  await user.click(screen.getByRole("button", { name: "Choose folder" }))
   await user.click(await screen.findByRole("button", { name: /january/ }))
   expect(await screen.findByText("old.jpg")).toBeInTheDocument()
   await user.click(screen.getByRole("button", { name: /backup/ }))
@@ -80,7 +82,7 @@ test("Scan is enabled again when the scan request throws", async () => {
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
-      if (url.endsWith("/api/settings")) return json({ lastRoot: null })
+      if (url.endsWith("/api/pick-folder") && init?.method === "POST") return json({ path: "/photos" })
       if (url.endsWith("/api/scans") && init?.method === "POST") throw new Error("offline")
       return new Response("missing", { status: 404 })
     }),
@@ -88,24 +90,25 @@ test("Scan is enabled again when the scan request throws", async () => {
 
   const user = userEvent.setup()
   mountApp(<App />)
-  await user.type(await screen.findByRole("textbox", { name: "Folder" }), "/photos")
-  await user.click(screen.getByRole("button", { name: "Scan" }))
+  await user.click(screen.getByRole("button", { name: "Choose folder" }))
   await waitFor(() => {
     expect(screen.getByRole("button", { name: "Scan" })).toBeEnabled()
   })
 })
 
-test("a rejected settings request leaves the folder form up", async () => {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => {
-      throw new Error("offline")
-    }),
-  )
+test("a reload does not choose a stored folder or start a scan", async () => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith("/api/settings")) return json({ lastRoot: "/photos" })
+    if (url.endsWith("/api/scans") && init?.method === "POST") return json({ scopeId: 7 })
+    return new Response("missing", { status: 404 })
+  })
+  vi.stubGlobal("fetch", fetchMock)
 
   mountApp(<App />)
-  expect(await screen.findByRole("textbox", { name: "Folder" })).toBeInTheDocument()
+  expect(await screen.findByText("No folder selected")).toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Scan" })).toBeDisabled()
+  expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("/api/scans"))).toBe(false)
 })
 
 const progress = {
@@ -114,6 +117,7 @@ const progress = {
   photosCompared: 0,
   skipped: 0,
   stopped: false,
+  finished: true,
 }
 
 function group(groupId: number, fileName: string) {
@@ -175,7 +179,7 @@ const fetchMock = Object.assign(
       }
       return json({ trashed: [], errors: [] })
     }
-    if (url.endsWith("/api/settings")) return json({ lastRoot: "/photos" })
+    if (url.endsWith("/api/pick-folder") && init?.method === "POST") return json({ path: "/photos" })
     if (url.endsWith("/api/scans") && init?.method === "POST") return json({ scopeId: 7 })
     if (url.endsWith("/api/scans/7")) return json(progress)
     if (url.endsWith("/api/scopes/7/folders")) {
@@ -214,6 +218,7 @@ describe("open group", () => {
     vi.stubGlobal("fetch", fetchMock)
     user = userEvent.setup()
     view = mountApp(<App />)
+    await user.click(screen.getByRole("button", { name: "Choose folder" }))
     await user.click(await screen.findByRole("button", { name: /january/ }))
     await user.click(await screen.findByRole("button", { name: /photo\.jpg/ }))
     expect(await screen.findByRole("button", { name: "Delete selected" })).toBeEnabled()
@@ -229,7 +234,9 @@ describe("open group", () => {
     // fixture group is already loaded, member 2 is checked, member 1 is not
     await user.click(screen.getByRole("button", { name: "Delete selected" }))
     await user.click(screen.getByRole("button", { name: "Move to Trash" }))
-    const body = JSON.parse(fetchMock.mock.calls.at(-1)[1].body)
+    const raw = fetchMock.mock.calls.at(-1)?.[1]?.body
+    if (typeof raw !== "string") throw new Error("expected a string body")
+    const body = JSON.parse(raw)
     expect(body.memberIds).toEqual([2])
   })
 })
