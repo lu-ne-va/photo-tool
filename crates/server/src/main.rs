@@ -1,0 +1,750 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use photo_core::{
+    app_support_dir, folder_tree, group_detail, groups_for_folder, move_to_trash, open_store,
+    run_scan, FolderNode, FolderTag, MemberKind, MemberView, Progress, ScanError, Store,
+    StoreError,
+};
+use rusqlite::{Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:17321";
+
+#[derive(Clone)]
+struct App {
+    store: Arc<Mutex<Store>>,
+    database: PathBuf,
+    scans: Arc<Mutex<HashMap<i64, Arc<ScanRun>>>>,
+}
+
+struct ScanRun {
+    stop: AtomicBool,
+    progress: Mutex<Progress>,
+    finished: AtomicBool,
+    stopped: AtomicBool,
+}
+
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "message": self.message }))).into_response()
+    }
+}
+
+#[derive(Deserialize)]
+struct ScanRequest {
+    root: String,
+}
+
+#[derive(Deserialize)]
+struct ResolvedRequest {
+    resolved: bool,
+}
+
+#[derive(Deserialize)]
+struct CheckedRequest {
+    checked: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrashRequest {
+    member_ids: Vec<i64>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TrashErrorBody {
+    member_id: i64,
+    message: String,
+}
+
+#[derive(serde::Serialize)]
+struct TrashResponse {
+    trashed: Vec<i64>,
+    errors: Vec<TrashErrorBody>,
+}
+
+struct MemberRow {
+    path: PathBuf,
+    checked: bool,
+    group_id: i64,
+    scope_id: i64,
+}
+
+fn main() {
+    let addr = listen_addr();
+    let database = database_path();
+    let store = match open_store(&database) {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!("photo-tool: {}", store_error_message(&err));
+            std::process::exit(1);
+        }
+    };
+    let app = App {
+        store: Arc::new(Mutex::new(store)),
+        database,
+        scans: Arc::new(Mutex::new(HashMap::new())),
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    runtime.block_on(async move {
+        let listener = match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => listener,
+            Err(err) => {
+                eprintln!("photo-tool: {err}");
+                std::process::exit(1);
+            }
+        };
+        let bound = match listener.local_addr() {
+            Ok(bound) => bound,
+            Err(err) => {
+                eprintln!("photo-tool: {err}");
+                std::process::exit(1);
+            }
+        };
+        println!("{bound}");
+        let _ = io::stdout().flush();
+        if should_open_browser() {
+            open_browser(bound);
+        }
+        let server = axum::serve(listener, router(app));
+        if let Err(err) = server.await {
+            eprintln!("photo-tool: {err}");
+            std::process::exit(1);
+        }
+    });
+}
+
+fn listen_addr() -> SocketAddr {
+    let text = std::env::var("PHOTO_TOOL_BIND").unwrap_or_else(|_| DEFAULT_LISTEN_ADDR.to_string());
+    match text.parse() {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("photo-tool: invalid listen address {text}: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn database_path() -> PathBuf {
+    match std::env::var("PHOTO_TOOL_DB") {
+        Ok(path) => PathBuf::from(path),
+        Err(_) => app_support_dir().join("photo-tool.sqlite"),
+    }
+}
+
+fn should_open_browser() -> bool {
+    browser_enabled(std::env::var("PHOTO_TOOL_OPEN").ok().as_deref())
+}
+
+fn browser_enabled(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+fn open_browser(addr: SocketAddr) {
+    let url = format!("http://{addr}/");
+    let _ = Command::new("open").arg(url).spawn();
+}
+
+fn router(app: App) -> Router {
+    Router::new()
+        .route("/api/settings", get(settings))
+        .route("/api/scans", post(create_scan))
+        .route("/api/scans/:scope_id", get(scan_progress))
+        .route("/api/scans/:scope_id/stop", post(stop_scan))
+        .route("/api/scopes/:scope_id/folders", get(folders))
+        .route("/api/folders/:folder_id/resolved", post(post_resolved))
+        .route("/api/folders/:folder_id/groups", get(folder_groups))
+        .route("/api/groups/:group_id", get(group))
+        .route("/api/groups/:group_id/trash", post(trash_group))
+        .route("/api/members/:member_id/checked", post(post_checked))
+        .route("/api/members/:member_id/thumb", get(thumb))
+        .route("/api/members/:member_id/preview", get(preview))
+        .with_state(app)
+}
+
+async fn settings(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    let store = Arc::clone(&app.store);
+    let root = blocking(move || {
+        let guard = store.lock().expect("store lock");
+        Ok(guard
+            .last_root()
+            .map(|path| path.to_string_lossy().into_owned()))
+    })
+    .await?;
+    Ok(Json(json!({ "lastRoot": root })))
+}
+
+async fn create_scan(
+    State(app): State<App>,
+    Json(body): Json<ScanRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let requested = PathBuf::from(&body.root);
+    let canonical = fs::canonicalize(&requested)
+        .map_err(|err| ApiError::bad_request(format!("{}: {err}", requested.display())))?;
+    let store = Arc::clone(&app.store);
+    let root = canonical.clone();
+    let scope_id = blocking(move || {
+        let guard = store.lock().expect("store lock");
+        guard.set_last_root(&root).map_err(map_store)?;
+        guard.scope_id(&root).map_err(map_store)
+    })
+    .await?;
+
+    let run = Arc::new(ScanRun {
+        stop: AtomicBool::new(false),
+        progress: Mutex::new(Progress::default()),
+        finished: AtomicBool::new(false),
+        stopped: AtomicBool::new(false),
+    });
+    app.scans
+        .lock()
+        .expect("scan lock")
+        .insert(scope_id, Arc::clone(&run));
+
+    let store = Arc::clone(&app.store);
+    let scan_root = canonical;
+    std::thread::Builder::new()
+        .name(format!("scan-{scope_id}"))
+        .spawn(move || run_scan_thread(store, scan_root, run))
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+
+    Ok(Json(json!({ "scopeId": scope_id })))
+}
+
+fn run_scan_thread(store: Arc<Mutex<Store>>, root: PathBuf, run: Arc<ScanRun>) {
+    let progress = Arc::clone(&run);
+    let outcome = {
+        let guard = store.lock().expect("store lock");
+        run_scan(&guard, &root, &run.stop, move |update| {
+            *progress.progress.lock().expect("progress lock") = update;
+        })
+    };
+    match outcome {
+        Ok(outcome) => run.stopped.store(outcome.stopped, Ordering::SeqCst),
+        Err(err) => eprintln!("scan failed: {}", scan_error_message(&err)),
+    }
+    run.finished.store(true, Ordering::SeqCst);
+}
+
+async fn scan_progress(
+    State(app): State<App>,
+    AxumPath(scope_id): AxumPath<i64>,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(run) = app.scans.lock().expect("scan lock").get(&scope_id).cloned() {
+        if !run.finished.load(Ordering::SeqCst) {
+            let progress = *run.progress.lock().expect("progress lock");
+            return Ok(Json(progress_json(progress, false)));
+        }
+    }
+    let store = Arc::clone(&app.store);
+    let database = app.database.clone();
+    let (progress, stopped) = blocking(move || {
+        let guard = store.lock().expect("store lock");
+        let progress = guard.progress(scope_id).map_err(map_store)?;
+        let stopped = read_stopped(&database, scope_id)?;
+        Ok((progress, stopped))
+    })
+    .await?;
+    Ok(Json(progress_json(progress, stopped)))
+}
+
+async fn stop_scan(
+    State(app): State<App>,
+    AxumPath(scope_id): AxumPath<i64>,
+) -> Result<StatusCode, ApiError> {
+    if let Some(run) = app.scans.lock().expect("scan lock").get(&scope_id) {
+        run.stop.store(true, Ordering::SeqCst);
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let database = app.database.clone();
+    let exists = blocking(move || scope_exists(&database, scope_id)).await?;
+    if exists {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found(format!("unknown scope {scope_id}")))
+    }
+}
+
+async fn folders(
+    State(app): State<App>,
+    AxumPath(scope_id): AxumPath<i64>,
+) -> Result<Json<Vec<Value>>, ApiError> {
+    let store = Arc::clone(&app.store);
+    let nodes = blocking(move || {
+        let guard = store.lock().expect("store lock");
+        folder_tree(&guard, scope_id).map_err(map_store)
+    })
+    .await?;
+    Ok(Json(nodes.into_iter().map(folder_json).collect()))
+}
+
+async fn post_resolved(
+    State(app): State<App>,
+    AxumPath(folder_id): AxumPath<i64>,
+    Json(body): Json<ResolvedRequest>,
+) -> Result<StatusCode, ApiError> {
+    let store = Arc::clone(&app.store);
+    blocking(move || {
+        let guard = store.lock().expect("store lock");
+        guard
+            .set_resolved(folder_id, body.resolved)
+            .map_err(map_store)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn folder_groups(
+    State(app): State<App>,
+    AxumPath(folder_id): AxumPath<i64>,
+) -> Result<Json<Vec<Value>>, ApiError> {
+    let store = Arc::clone(&app.store);
+    let groups = blocking(move || {
+        let guard = store.lock().expect("store lock");
+        groups_for_folder(&guard, folder_id).map_err(map_store)
+    })
+    .await?;
+    Ok(Json(
+        groups
+            .into_iter()
+            .map(|group| {
+                json!({
+                    "groupId": group.group_id,
+                    "fileName": group.file_name,
+                    "filesFromFolder": group.files_from_folder,
+                    "copyCount": group.copy_count,
+                    "thumbMemberId": group.thumb_member_id,
+                })
+            })
+            .collect(),
+    ))
+}
+
+async fn group(
+    State(app): State<App>,
+    AxumPath(group_id): AxumPath<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let store = Arc::clone(&app.store);
+    let detail = blocking(move || {
+        let guard = store.lock().expect("store lock");
+        group_detail(&guard, group_id).map_err(map_store)
+    })
+    .await?;
+    Ok(Json(group_json(detail)))
+}
+
+async fn post_checked(
+    State(app): State<App>,
+    AxumPath(member_id): AxumPath<i64>,
+    Json(body): Json<CheckedRequest>,
+) -> Result<StatusCode, ApiError> {
+    let store = Arc::clone(&app.store);
+    blocking(move || {
+        let guard = store.lock().expect("store lock");
+        guard
+            .set_checked(member_id, body.checked)
+            .map_err(map_store)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn trash_group(
+    State(app): State<App>,
+    AxumPath(group_id): AxumPath<i64>,
+    Json(body): Json<TrashRequest>,
+) -> Result<Json<TrashResponse>, ApiError> {
+    let store = Arc::clone(&app.store);
+    let database = app.database.clone();
+    blocking(move || {
+        let _guard = store.lock().expect("store lock");
+        trash_checked_members(&database, group_id, &body.member_ids)
+    })
+    .await
+    .map(Json)
+}
+
+async fn thumb(
+    State(app): State<App>,
+    AxumPath(member_id): AxumPath<i64>,
+) -> Result<Response, ApiError> {
+    let database = app.database.clone();
+    let store = Arc::clone(&app.store);
+    let bytes = blocking(move || {
+        let _guard = store.lock().expect("store lock");
+        let (_path, scope_id) = member_location(&database, member_id)?;
+        let thumb = thumbnail_file(&database, scope_id, member_id);
+        read_file(&thumb)
+    })
+    .await?;
+    Ok(bytes_response(bytes, "image/jpeg"))
+}
+
+async fn preview(
+    State(app): State<App>,
+    AxumPath(member_id): AxumPath<i64>,
+) -> Result<Response, ApiError> {
+    let database = app.database.clone();
+    let store = Arc::clone(&app.store);
+    let (bytes, content_type) = blocking(move || {
+        let _guard = store.lock().expect("store lock");
+        let (path, _scope_id) = member_location(&database, member_id)?;
+        let content_type = content_type_for(&path);
+        let bytes = read_file(&path)?;
+        Ok((bytes, content_type))
+    })
+    .await?;
+    Ok(bytes_response(bytes, content_type))
+}
+
+fn trash_checked_members(
+    database: &Path,
+    group_id: i64,
+    member_ids: &[i64],
+) -> Result<TrashResponse, ApiError> {
+    let conn = open_sql(database)?;
+    if !group_exists(&conn, group_id)? {
+        return Err(ApiError::not_found(format!("unknown group {group_id}")));
+    }
+
+    let mut trashed = Vec::new();
+    let mut errors = Vec::new();
+    for member_id in member_ids {
+        match load_member(&conn, *member_id)? {
+            None => errors.push(trash_error(*member_id, "unknown member")),
+            Some(member) if member.group_id != group_id => {
+                errors.push(trash_error(*member_id, "not in group"));
+            }
+            Some(member) if !member.checked => {
+                errors.push(trash_error(*member_id, "not checked"));
+            }
+            Some(member) => {
+                let outcome = move_to_trash(std::slice::from_ref(&member.path));
+                let outcome = &outcome[0];
+                if outcome.trashed {
+                    conn.execute("DELETE FROM group_member WHERE id = ?1", [member_id])
+                        .map_err(|err| ApiError::internal(err.to_string()))?;
+                    let _ = fs::remove_file(thumbnail_file(database, member.scope_id, *member_id));
+                    trashed.push(*member_id);
+                } else {
+                    let message = outcome
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| "trash failed".to_string());
+                    errors.push(trash_error(*member_id, message));
+                }
+            }
+        }
+    }
+
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM group_member WHERE group_id = ?1",
+            [group_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    if remaining < 2 {
+        conn.execute("DELETE FROM group_member WHERE group_id = ?1", [group_id])
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        conn.execute("DELETE FROM duplicate_group WHERE id = ?1", [group_id])
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+    }
+
+    Ok(TrashResponse { trashed, errors })
+}
+
+fn trash_error(member_id: i64, message: impl Into<String>) -> TrashErrorBody {
+    TrashErrorBody {
+        member_id,
+        message: message.into(),
+    }
+}
+
+fn load_member(conn: &Connection, member_id: i64) -> Result<Option<MemberRow>, ApiError> {
+    let row = conn
+        .query_row(
+            "SELECT m.path, m.checked, m.group_id, g.scope_id
+             FROM group_member m
+             JOIN duplicate_group g ON g.id = m.group_id
+             WHERE m.id = ?1",
+            [member_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(row.map(|(path, checked, group_id, scope_id)| MemberRow {
+        path: PathBuf::from(path),
+        checked: checked != 0,
+        group_id,
+        scope_id,
+    }))
+}
+
+fn group_exists(conn: &Connection, group_id: i64) -> Result<bool, ApiError> {
+    let found = conn
+        .query_row(
+            "SELECT 1 FROM duplicate_group WHERE id = ?1",
+            [group_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(found.is_some())
+}
+
+fn member_location(database: &Path, member_id: i64) -> Result<(PathBuf, i64), ApiError> {
+    let conn = open_sql(database)?;
+    let row = conn
+        .query_row(
+            "SELECT m.path, g.scope_id
+             FROM group_member m
+             JOIN duplicate_group g ON g.id = m.group_id
+             WHERE m.id = ?1",
+            [member_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    match row {
+        Some((path, scope_id)) => Ok((PathBuf::from(path), scope_id)),
+        None => Err(ApiError::not_found(format!("unknown member {member_id}"))),
+    }
+}
+
+fn open_sql(database: &Path) -> Result<Connection, ApiError> {
+    let conn = Connection::open(database).map_err(|err| ApiError::internal(err.to_string()))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(conn)
+}
+
+fn read_stopped(database: &Path, scope_id: i64) -> Result<bool, ApiError> {
+    let conn = open_sql(database)?;
+    let stopped: i64 = conn
+        .query_row(
+            "SELECT stopped FROM scope WHERE id = ?1",
+            [scope_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| match err {
+            rusqlite::Error::QueryReturnedNoRows => {
+                ApiError::not_found(format!("unknown scope {scope_id}"))
+            }
+            other => ApiError::internal(other.to_string()),
+        })?;
+    Ok(stopped != 0)
+}
+
+fn scope_exists(database: &Path, scope_id: i64) -> Result<bool, ApiError> {
+    let conn = open_sql(database)?;
+    let found = conn
+        .query_row("SELECT 1 FROM scope WHERE id = ?1", [scope_id], |row| {
+            row.get::<_, i64>(0)
+        })
+        .optional()
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(found.is_some())
+}
+
+fn thumbnail_file(database: &Path, scope_id: i64, member_id: i64) -> PathBuf {
+    let parent = match database.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    parent
+        .join(scope_id.to_string())
+        .join(format!("{member_id}.jpg"))
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>, ApiError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(ApiError::not_found(format!("missing {}", path.display())))
+        }
+        Err(err) => Err(ApiError::internal(format!("{}: {err}", path.display()))),
+    }
+}
+
+fn content_type_for(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("tif" | "tiff") => "image/tiff",
+        Some("heic" | "heif") => "image/heic",
+        _ => "application/octet-stream",
+    }
+}
+
+fn bytes_response(bytes: Vec<u8>, content_type: &'static str) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, content_type)],
+        bytes,
+    )
+        .into_response()
+}
+
+fn progress_json(progress: Progress, stopped: bool) -> Value {
+    json!({
+        "filesSeen": progress.files_seen,
+        "filesHashed": progress.files_hashed,
+        "photosCompared": progress.photos_compared,
+        "skipped": progress.skipped,
+        "stopped": stopped,
+    })
+}
+
+fn folder_json(node: FolderNode) -> Value {
+    json!({
+        "id": node.id,
+        "parentId": node.parent_id,
+        "name": node.name,
+        "directDuplicateFiles": node.direct_duplicate_files,
+        "tag": match node.tag {
+            Some(FolderTag::Clear) => Some("clear"),
+            Some(FolderTag::Resolved) => Some("resolved"),
+            None => None,
+        },
+    })
+}
+
+fn group_json(detail: photo_core::GroupDetail) -> Value {
+    json!({
+        "groupId": detail.group_id,
+        "previewMemberId": detail.preview_member_id,
+        "members": detail.members.iter().map(member_json).collect::<Vec<_>>(),
+    })
+}
+
+fn member_json(member: &MemberView) -> Value {
+    json!({
+        "id": member.id,
+        "relativePath": member.relative_path,
+        "size": member.size,
+        "percent": member.percent,
+        "kind": match member.kind {
+            MemberKind::Exact => "exact",
+            MemberKind::Similar => "similar",
+        },
+        "checked": member.checked,
+        "resolved": member.resolved,
+        "bar": member.bar,
+    })
+}
+
+fn map_store(err: StoreError) -> ApiError {
+    match err {
+        StoreError::Sqlite(message) if message.contains("unknown") => ApiError::not_found(message),
+        StoreError::Sqlite(message) => ApiError::internal(message),
+        StoreError::Io { path, message } => {
+            ApiError::internal(format!("{}: {message}", path.display()))
+        }
+    }
+}
+
+fn store_error_message(err: &StoreError) -> String {
+    match err {
+        StoreError::Io { path, message } => format!("{}: {message}", path.display()),
+        StoreError::Sqlite(message) => message.clone(),
+    }
+}
+
+fn scan_error_message(err: &ScanError) -> String {
+    match err {
+        ScanError::Walk(err) => format!("{err:?}"),
+        ScanError::Store(err) => store_error_message(err),
+        ScanError::Io { path, message } => format!("{}: {message}", path.display()),
+    }
+}
+
+async fn blocking<T>(
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(err) => Err(ApiError::internal(err.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{browser_enabled, DEFAULT_LISTEN_ADDR};
+
+    #[test]
+    fn binary_listens_on_loopback_17321() {
+        assert_eq!(DEFAULT_LISTEN_ADDR, "127.0.0.1:17321");
+    }
+
+    #[test]
+    fn photo_tool_open_zero_does_not_open_a_browser() {
+        assert!(!browser_enabled(Some("0")));
+        assert!(browser_enabled(None));
+        assert!(browser_enabled(Some("1")));
+    }
+}
