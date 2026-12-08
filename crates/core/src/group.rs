@@ -1,7 +1,9 @@
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::hash::ExactGroup;
+use crate::lookalike_joins;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberKind {
@@ -68,6 +70,12 @@ pub struct NameCandidate {
     pub size: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookalikePhoto {
+    pub path: PathBuf,
+    pub size: u64,
+}
+
 pub fn with_name_matches(groups: Vec<Group>, photos: &[NameCandidate]) -> Vec<Group> {
     let stems: Vec<String> = photos
         .iter()
@@ -101,7 +109,10 @@ pub fn with_name_matches(groups: Vec<Group>, photos: &[NameCandidate]) -> Vec<Gr
 
     let mut component: HashMap<usize, Vec<usize>> = HashMap::new();
     for index in 0..photos.len() {
-        component.entry(find(&mut parent, index)).or_default().push(index);
+        component
+            .entry(find(&mut parent, index))
+            .or_default()
+            .push(index);
     }
 
     let mut slots: Vec<Option<Group>> = groups.into_iter().map(Some).collect();
@@ -156,7 +167,9 @@ pub fn with_name_matches(groups: Vec<Group>, photos: &[NameCandidate]) -> Vec<Gr
         for other in touched.iter().skip(1) {
             if let Some(group) = slots[*other].take() {
                 let slot = slots[dest].as_mut().expect("destination group");
-                slot.reclaimable_bytes = slot.reclaimable_bytes.saturating_add(group.reclaimable_bytes);
+                slot.reclaimable_bytes = slot
+                    .reclaimable_bytes
+                    .saturating_add(group.reclaimable_bytes);
                 slot.members.extend(group.members);
             }
         }
@@ -169,7 +182,8 @@ pub fn with_name_matches(groups: Vec<Group>, photos: &[NameCandidate]) -> Vec<Gr
                 kind: MemberKind::Name,
             });
         }
-        slot.members.sort_by(|left, right| left.path.cmp(&right.path));
+        slot.members
+            .sort_by(|left, right| left.path.cmp(&right.path));
         set_largest(slot);
     }
 
@@ -184,7 +198,12 @@ pub fn with_name_matches(groups: Vec<Group>, photos: &[NameCandidate]) -> Vec<Gr
 }
 
 fn set_largest(group: &mut Group) {
-    let max_size = group.members.iter().map(|member| member.size).max().unwrap_or(0);
+    let max_size = group
+        .members
+        .iter()
+        .map(|member| member.size)
+        .max()
+        .unwrap_or(0);
     if let Some(path) = group
         .members
         .iter()
@@ -210,6 +229,215 @@ fn union(parent: &mut [usize], left: usize, right: usize) {
     if left != right {
         parent[right] = left;
     }
+}
+
+pub fn with_lookalike_matches(
+    groups: Vec<Group>,
+    photos: &[LookalikePhoto],
+    score: impl Fn(&Path, &Path) -> Option<(u8, u8)>,
+) -> Vec<Group> {
+    let mut groups = groups;
+    let mut grouped: HashSet<PathBuf> = HashSet::new();
+    for group in &groups {
+        for member in &group.members {
+            grouped.insert(member.path.clone());
+        }
+    }
+    let mut seen = grouped;
+    let mut pending = Vec::new();
+    for photo in photos {
+        if seen.insert(photo.path.clone()) {
+            pending.push(photo.clone());
+        }
+    }
+
+    loop {
+        if attach_best_lookalike(&mut groups, &mut pending, &score) {
+            continue;
+        }
+        if pair_best_lookalike(&mut groups, &mut pending, &score) {
+            continue;
+        }
+        break;
+    }
+
+    let mut groups: Vec<Group> = groups
+        .into_iter()
+        .filter(|group| group.members.len() >= 2)
+        .collect();
+    sort_groups(&mut groups);
+    groups
+}
+
+struct LookalikeChoice {
+    structure: u8,
+    reference_size: u64,
+    reference_path: PathBuf,
+    photo_path: PathBuf,
+}
+
+fn beats(choice: &LookalikeChoice, current: &LookalikeChoice) -> bool {
+    (choice.structure, choice.reference_size)
+        .cmp(&(current.structure, current.reference_size))
+        .then_with(|| {
+            current
+                .reference_path
+                .cmp(&choice.reference_path)
+                .then_with(|| current.photo_path.cmp(&choice.photo_path))
+        })
+        == Ordering::Greater
+}
+
+fn attach_best_lookalike(
+    groups: &mut [Group],
+    pending: &mut Vec<LookalikePhoto>,
+    score: &impl Fn(&Path, &Path) -> Option<(u8, u8)>,
+) -> bool {
+    let mut best: Option<(LookalikeChoice, usize, usize)> = None;
+    for (photo_index, photo) in pending.iter().enumerate() {
+        for (group_index, group) in groups.iter().enumerate() {
+            if group.members.is_empty() {
+                continue;
+            }
+            let Some(structure) = joining_structure(score, &photo.path, &group.largest_path) else {
+                continue;
+            };
+            let choice = LookalikeChoice {
+                structure,
+                reference_size: member_size(group, &group.largest_path),
+                reference_path: group.largest_path.clone(),
+                photo_path: photo.path.clone(),
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(current, _, _)| beats(&choice, current))
+            {
+                best = Some((choice, photo_index, group_index));
+            }
+        }
+    }
+    let Some((choice, photo_index, group_index)) = best else {
+        return false;
+    };
+    let photo = pending.swap_remove(photo_index);
+    add_similar_member(
+        &mut groups[group_index],
+        photo.path,
+        photo.size,
+        choice.structure,
+    );
+    true
+}
+
+fn pair_best_lookalike(
+    groups: &mut Vec<Group>,
+    pending: &mut Vec<LookalikePhoto>,
+    score: &impl Fn(&Path, &Path) -> Option<(u8, u8)>,
+) -> bool {
+    let mut best: Option<(LookalikeChoice, usize, usize)> = None;
+    for left in 0..pending.len() {
+        for right in (left + 1)..pending.len() {
+            let (reference_index, candidate_index) =
+                if is_reference(&pending[left], &pending[right]) {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+            let reference = &pending[reference_index];
+            let candidate = &pending[candidate_index];
+            let Some(structure) = joining_structure(score, &candidate.path, &reference.path) else {
+                continue;
+            };
+            let choice = LookalikeChoice {
+                structure,
+                reference_size: reference.size,
+                reference_path: reference.path.clone(),
+                photo_path: candidate.path.clone(),
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(current, _, _)| beats(&choice, current))
+            {
+                best = Some((choice, reference_index, candidate_index));
+            }
+        }
+    }
+    let Some((choice, reference_index, candidate_index)) = best else {
+        return false;
+    };
+    let higher = reference_index.max(candidate_index);
+    let lower = reference_index.min(candidate_index);
+    let first = pending.swap_remove(higher);
+    let second = pending.swap_remove(lower);
+    let (reference, candidate) = if first.path == choice.reference_path {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    groups.push(similar_group(reference, candidate, choice.structure));
+    true
+}
+
+fn joining_structure(
+    score: &impl Fn(&Path, &Path) -> Option<(u8, u8)>,
+    candidate: &Path,
+    reference: &Path,
+) -> Option<u8> {
+    let (structure, color) = score(candidate, reference)?;
+    if lookalike_joins(structure, color) {
+        Some(structure)
+    } else {
+        None
+    }
+}
+
+fn is_reference(photo: &LookalikePhoto, other: &LookalikePhoto) -> bool {
+    photo.size > other.size || (photo.size == other.size && photo.path <= other.path)
+}
+
+fn member_size(group: &Group, path: &Path) -> u64 {
+    group
+        .members
+        .iter()
+        .find(|member| member.path == path)
+        .map(|member| member.size)
+        .unwrap_or(0)
+}
+
+fn similar_group(reference: LookalikePhoto, candidate: LookalikePhoto, percent: u8) -> Group {
+    let mut group = Group {
+        largest_path: PathBuf::new(),
+        members: Vec::new(),
+        reclaimable_bytes: 0,
+    };
+    add_similar_member(&mut group, reference.path, reference.size, 100);
+    add_similar_member(&mut group, candidate.path, candidate.size, percent);
+    group
+}
+
+fn add_similar_member(group: &mut Group, path: PathBuf, size: u64, percent: u8) {
+    group.members.push(Member {
+        path: path.clone(),
+        size,
+        percent,
+        kind: MemberKind::Similar,
+    });
+    group
+        .members
+        .sort_by(|left, right| left.path.cmp(&right.path));
+    set_largest(group);
+    if group.largest_path != path {
+        group.reclaimable_bytes = group.reclaimable_bytes.saturating_add(size);
+    }
+}
+
+fn sort_groups(groups: &mut [Group]) {
+    groups.sort_by(|left, right| {
+        right
+            .reclaimable_bytes
+            .cmp(&left.reclaimable_bytes)
+            .then_with(|| left.largest_path.cmp(&right.largest_path))
+    });
 }
 
 pub fn groups_from_exact(exact: Vec<ExactGroup>) -> Vec<Group> {
