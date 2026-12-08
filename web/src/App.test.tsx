@@ -1,6 +1,7 @@
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
+import { type ReactElement } from "react"
+import { act, cleanup, render as mountApp, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { afterEach, expect, test, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import App from "./App"
 
 const folders = [
@@ -35,7 +36,7 @@ test("a stale groups response does not replace the groups for the later folder",
   )
 
   const user = userEvent.setup()
-  render(<App />)
+  mountApp(<App />)
   await user.click(await screen.findByRole("button", { name: /january/ }))
   await user.click(screen.getByRole("button", { name: /backup/ }))
   expect(await screen.findByText("backup.jpg")).toBeInTheDocument()
@@ -64,7 +65,7 @@ test("a failed groups response clears the previous folder's groups", async () =>
   )
 
   const user = userEvent.setup()
-  render(<App />)
+  mountApp(<App />)
   await user.click(await screen.findByRole("button", { name: /january/ }))
   expect(await screen.findByText("old.jpg")).toBeInTheDocument()
   await user.click(screen.getByRole("button", { name: /backup/ }))
@@ -86,7 +87,7 @@ test("Scan is enabled again when the scan request throws", async () => {
   )
 
   const user = userEvent.setup()
-  render(<App />)
+  mountApp(<App />)
   await user.type(await screen.findByRole("textbox", { name: "Folder" }), "/photos")
   await user.click(screen.getByRole("button", { name: "Scan" }))
   await waitFor(() => {
@@ -102,7 +103,7 @@ test("a rejected settings request leaves the folder form up", async () => {
     }),
   )
 
-  render(<App />)
+  mountApp(<App />)
   expect(await screen.findByRole("textbox", { name: "Folder" })).toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Scan" })).toBeDisabled()
 })
@@ -125,3 +126,110 @@ function json(body: unknown) {
     headers: { "Content-Type": "application/json" },
   })
 }
+
+const openGroup = {
+  groupId: 3,
+  previewMemberId: 1,
+  members: [
+    {
+      id: 1,
+      relativePath: "january/one.jpg",
+      size: 1000,
+      percent: 100,
+      kind: "exact",
+      checked: false,
+      resolved: false,
+      bar: null,
+    },
+    {
+      id: 2,
+      relativePath: "backup/two.jpg",
+      size: 2500,
+      percent: 100,
+      kind: "exact",
+      checked: true,
+      resolved: false,
+      bar: null,
+    },
+  ],
+}
+
+const queuedResponses: string[] = []
+let releaseQueued: (() => void) | null = null
+
+const fetchMock = Object.assign(
+  vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (init?.method === "POST" && url.endsWith("/trash")) {
+      const body = queuedResponses.shift()
+      if (body !== undefined) {
+        return new Promise<Response>((resolve) => {
+          releaseQueued = () =>
+            resolve(
+              new Response(body, {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              }),
+            )
+        })
+      }
+      return json({ trashed: [], errors: [] })
+    }
+    if (url.endsWith("/api/settings")) return json({ lastRoot: "/photos" })
+    if (url.endsWith("/api/scans") && init?.method === "POST") return json({ scopeId: 7 })
+    if (url.endsWith("/api/scans/7")) return json(progress)
+    if (url.endsWith("/api/scopes/7/folders")) {
+      return json([{ id: 1, parentId: null, name: "january", directDuplicateFiles: 1, tag: null }])
+    }
+    if (url.endsWith("/api/folders/1/groups")) {
+      return json([{ groupId: 3, fileName: "photo.jpg", filesFromFolder: 1, copyCount: 2, thumbMemberId: 1 }])
+    }
+    if (url.endsWith("/api/groups/3")) return json(openGroup)
+    if (url.endsWith("/checked")) return new Response(null, { status: 204 })
+    return new Response("missing", { status: 404 })
+  }),
+  {
+    mockResponseOnce(body: string) {
+      queuedResponses.push(body)
+    },
+  },
+)
+
+describe("open group", () => {
+  let user = userEvent.setup()
+  let view: ReturnType<typeof mountApp>
+
+  afterEach(async () => {
+    await act(async () => {
+      releaseQueued?.()
+      releaseQueued = null
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+  })
+
+  beforeEach(async () => {
+    queuedResponses.length = 0
+    releaseQueued = null
+    fetchMock.mockClear()
+    vi.stubGlobal("fetch", fetchMock)
+    user = userEvent.setup()
+    view = mountApp(<App />)
+    await user.click(await screen.findByRole("button", { name: /january/ }))
+    await user.click(await screen.findByRole("button", { name: /photo\.jpg/ }))
+    expect(await screen.findByRole("button", { name: "Delete selected" })).toBeEnabled()
+  })
+
+  function render(ui: ReactElement) {
+    view.rerender(ui)
+  }
+
+  test("confirming delete posts only the checked member ids", async () => {
+    fetchMock.mockResponseOnce(JSON.stringify({ trashed: [2], errors: [] }))
+    render(<App />)
+    // fixture group is already loaded, member 2 is checked, member 1 is not
+    await user.click(screen.getByRole("button", { name: "Delete selected" }))
+    await user.click(screen.getByRole("button", { name: "Move to Trash" }))
+    const body = JSON.parse(fetchMock.mock.calls.at(-1)[1].body)
+    expect(body.memberIds).toEqual([2])
+  })
+})
