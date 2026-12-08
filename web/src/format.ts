@@ -1,0 +1,22 @@
+export function formatContentCreated(value: string) {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(date)
+}
+
+export function formatSize(size: number) {
+  if (size >= 1_000_000) {
+    const mb = size / 1_000_000
+    return `${Number.isInteger(mb) ? mb.toFixed(0) : mb.toFixed(1)} MB`
+  }
+  if (size >= 1_000) {
+    return `${Math.round(size / 1_000)} KB`
+  }
+  return `${size} B`
+}
