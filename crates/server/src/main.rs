@@ -583,10 +583,16 @@ async fn folder_file_thumb(
     let database = app.database.clone();
     let store = Arc::clone(&app.store);
     let relative_path = query.path;
-    let (bytes, content_type) = blocking(move || {
+    let (resolved, member_id) = blocking(move || {
         let _guard = store.lock().expect("store lock");
         let resolved = resolve_folder_file(&database, folder_id, &relative_path)?;
-        if let Some(member_id) = member_id_at(&database, resolved.scan_id, &resolved.path)? {
+        let member_id = member_id_at(&database, resolved.scan_id, &resolved.path)?;
+        Ok((resolved, member_id))
+    })
+    .await?;
+    let database = app.database.clone();
+    let (bytes, content_type) = blocking(move || {
+        if let Some(member_id) = member_id {
             let thumb = ensure_thumbnail(&database, resolved.scan_id, member_id, &resolved.path)
                 .map_err(|err| ApiError::not_found(scan_error_message(&err)))?;
             let content_type = content_type_for(&thumb);
