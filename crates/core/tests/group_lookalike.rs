@@ -1,5 +1,6 @@
 use core::{
     groups_from_exact, with_lookalike_matches, with_lookalike_matches_until, with_name_matches,
+    LookalikeThresholds,
     ContentHash, ExactGroup, LookalikePhoto, MemberKind, NameCandidate,
 };
 use std::path::{Path, PathBuf};
@@ -86,6 +87,7 @@ fn stop_before_compare_scores_nothing_and_keeps_existing_groups() {
             calls.fetch_add(1, Ordering::SeqCst);
             Some((95, 95))
         },
+        &LookalikeThresholds::default(),
         &AtomicBool::new(true),
         |_| panic!("no photo is compared after stop"),
     );
@@ -104,6 +106,7 @@ fn progress_counts_every_pending_photo_once() {
         vec![],
         &photos,
         |_c: &Path, _r: &Path| None,
+        &LookalikeThresholds::default(),
         &AtomicBool::new(false),
         |count| seen.push(count),
     );

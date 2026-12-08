@@ -19,11 +19,14 @@ pub use query::{
     GroupDetail, MemberView,
 };
 pub use rename::{rename_member, RenameError};
-pub use scan::{ensure_thumbnail, run_scan, Progress, ScanError, ScanOutcome, ScanStage};
+pub use scan::{
+    ensure_thumbnail, run_scan, MatchOptions, Progress, ScanError, ScanOutcome, ScanStage,
+};
 pub use similar::{
-    color_percent, color_signature, decode_photo, embed_image, lookalike_joins, lookalike_score,
-    model_runs, photo_features, structure_percent, ColorSignature, Embedding, PhotoFeatures,
-    SimilarError, COLOR_SOFT, MODEL_ENV, STRUCTURE_COLOR_WAIVE, STRUCTURE_JOIN,
+    color_percent, color_signature, decode_photo, embed_image, lookalike_joins,
+    lookalike_joins_with, lookalike_score, model_runs, photo_features, structure_percent,
+    ColorSignature, Embedding, LookalikeThresholds, PhotoFeatures, SimilarError, COLOR_SOFT,
+    MODEL_ENV, STRUCTURE_COLOR_WAIVE, STRUCTURE_JOIN,
 };
 pub use store::{
     app_support_dir, delete_scan, list_saved_scans, open_store, prune_saved_scans, ScanSummary,

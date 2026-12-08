@@ -1,6 +1,6 @@
 use core::{
-    color_percent, color_signature, lookalike_joins, lookalike_score, photo_features,
-    structure_percent, STRUCTURE_JOIN,
+    color_percent, color_signature, lookalike_joins, lookalike_joins_with, lookalike_score,
+    photo_features, structure_percent, LookalikeThresholds, MatchOptions, STRUCTURE_JOIN,
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, Rgb, RgbImage};
@@ -175,6 +175,28 @@ fn print_like_color_shift_still_joins_when_structure_high() {
     let structure = lookalike_score(&b, &a);
     let color = color_percent(&a.color, &b.color);
     assert!(lookalike_joins(structure, color));
+}
+
+#[test]
+fn lookalike_joins_with_custom_thresholds() {
+    let strict = LookalikeThresholds {
+        structure_join: 80,
+        color_soft: 50,
+        structure_color_waive: 90,
+    };
+    assert!(!lookalike_joins_with(75, 45, &strict)); // would pass defaults
+    assert!(lookalike_joins_with(80, 50, &strict));
+    assert!(lookalike_joins_with(90, 0, &strict)); // waive
+}
+
+#[test]
+fn match_options_reject_waive_below_join_and_out_of_range() {
+    let mut opts = MatchOptions::default();
+    opts.lookalike.structure_color_waive = 70; // < 75 join
+    assert!(opts.validate().is_err());
+    opts = MatchOptions::default();
+    opts.lookalike.structure_join = 101;
+    assert!(opts.validate().is_err());
 }
 
 #[test]

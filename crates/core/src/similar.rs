@@ -10,6 +10,23 @@ pub const STRUCTURE_JOIN: u8 = 75;
 pub const COLOR_SOFT: u8 = 45;
 pub const STRUCTURE_COLOR_WAIVE: u8 = 88;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LookalikeThresholds {
+    pub structure_join: u8,
+    pub color_soft: u8,
+    pub structure_color_waive: u8,
+}
+
+impl Default for LookalikeThresholds {
+    fn default() -> Self {
+        Self {
+            structure_join: STRUCTURE_JOIN,
+            color_soft: COLOR_SOFT,
+            structure_color_waive: STRUCTURE_COLOR_WAIVE,
+        }
+    }
+}
+
 const BINS_PER_CHANNEL: usize = 4;
 const BIN_COUNT: usize = BINS_PER_CHANNEL * BINS_PER_CHANNEL * BINS_PER_CHANNEL;
 
@@ -21,11 +38,15 @@ pub struct ColorSignature {
 
 /// Structure is primary. Color must also clear the soft bar unless structure
 /// is high enough that color (print / white-balance drift) is waived.
-pub fn lookalike_joins(structure: u8, color: u8) -> bool {
-    if structure >= STRUCTURE_COLOR_WAIVE {
+pub fn lookalike_joins_with(structure: u8, color: u8, t: &LookalikeThresholds) -> bool {
+    if structure >= t.structure_color_waive {
         return true;
     }
-    structure >= STRUCTURE_JOIN && color >= COLOR_SOFT
+    structure >= t.structure_join && color >= t.color_soft
+}
+
+pub fn lookalike_joins(structure: u8, color: u8) -> bool {
+    lookalike_joins_with(structure, color, &LookalikeThresholds::default())
 }
 
 pub fn color_signature(img: &DynamicImage) -> ColorSignature {

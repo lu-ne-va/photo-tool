@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use image::DynamicImage;
 
 use crate::hash::{content_hash, prefix_hash, ContentHash, ExactGroup, HashError};
-use crate::similar::SimilarError;
+use crate::similar::{LookalikeThresholds, SimilarError};
 use crate::store::{Store, StoreError};
 use crate::walk::{list_files_with_skips_progress, FileEntry, WalkError};
 use crate::{
@@ -16,6 +16,45 @@ use crate::{
     with_lookalike_matches_until, with_name_matches_progress, LookalikePhoto, NameCandidate,
     PhotoFeatures,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchOptions {
+    pub match_names: bool,
+    pub match_lookalikes: bool,
+    pub lookalike: LookalikeThresholds,
+}
+
+impl Default for MatchOptions {
+    fn default() -> Self {
+        Self {
+            match_names: true,
+            match_lookalikes: true,
+            lookalike: LookalikeThresholds::default(),
+        }
+    }
+}
+
+impl MatchOptions {
+    pub fn validate(&self) -> Result<(), String> {
+        let t = &self.lookalike;
+        for (name, value) in [
+            ("structure_join", t.structure_join),
+            ("color_soft", t.color_soft),
+            ("structure_color_waive", t.structure_color_waive),
+        ] {
+            if value > 100 {
+                return Err(format!("{name} must be between 0 and 100 (got {value})"));
+            }
+        }
+        if t.structure_color_waive < t.structure_join {
+            return Err(format!(
+                "structure_color_waive must be at least structure_join ({} < {})",
+                t.structure_color_waive, t.structure_join
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScanStage {
@@ -172,6 +211,7 @@ pub fn run_scan(
                 color_percent(&candidate.color, &reference.color),
             ))
         },
+        &LookalikeThresholds::default(),
         stop,
         |photos| {
             progress.photos_matched = photos;

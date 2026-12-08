@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use crate::hash::ExactGroup;
-use crate::lookalike_joins;
+use crate::{lookalike_joins_with, LookalikeThresholds};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberKind {
@@ -255,7 +255,15 @@ pub fn with_lookalike_matches(
     photos: &[LookalikePhoto],
     score: impl Fn(&Path, &Path) -> Option<(u8, u8)> + Sync,
 ) -> Vec<Group> {
-    with_lookalike_matches_until(groups, photos, score, &AtomicBool::new(false), |_| {}).groups
+    with_lookalike_matches_until(
+        groups,
+        photos,
+        score,
+        &LookalikeThresholds::default(),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .groups
 }
 
 /// Photos not already grouped are scored once against each other and against
@@ -270,6 +278,7 @@ pub fn with_lookalike_matches_until(
     groups: Vec<Group>,
     photos: &[LookalikePhoto],
     score: impl Fn(&Path, &Path) -> Option<(u8, u8)> + Sync,
+    thresholds: &LookalikeThresholds,
     stop: &AtomicBool,
     mut on_compared: impl FnMut(u64),
 ) -> LookalikeMatches {
@@ -296,7 +305,7 @@ pub fn with_lookalike_matches_until(
         })
         .collect();
 
-    let rows = score_rows(&pending, &hosts, &score, stop, &mut on_compared);
+    let rows = score_rows(&pending, &hosts, &score, thresholds, stop, &mut on_compared);
     let stopped = rows.len() < pending.len();
     join_greedily(&mut groups, &pending, rows);
     for group in &mut groups {
@@ -323,6 +332,7 @@ fn score_rows<F>(
     pending: &[LookalikePhoto],
     hosts: &[Option<LookalikePhoto>],
     score: &F,
+    thresholds: &LookalikeThresholds,
     stop: &AtomicBool,
     on_compared: &mut impl FnMut(u64),
 ) -> Vec<ScoredRow>
@@ -346,7 +356,7 @@ where
                         break;
                     }
                     if sender
-                        .send(score_row(photo, pending, hosts, score))
+                        .send(score_row(photo, pending, hosts, score, thresholds))
                         .is_err()
                     {
                         break;
@@ -368,15 +378,26 @@ fn score_row(
     pending: &[LookalikePhoto],
     hosts: &[Option<LookalikePhoto>],
     score: &impl Fn(&Path, &Path) -> Option<(u8, u8)>,
+    thresholds: &LookalikeThresholds,
 ) -> ScoredRow {
     let this = &pending[photo];
     let hosts = hosts
         .iter()
         .enumerate()
-        .filter_map(|(group, host)| Some((group, pair_structure(score, this, host.as_ref()?)?)))
+        .filter_map(|(group, host)| {
+            Some((
+                group,
+                pair_structure(score, thresholds, this, host.as_ref()?)?,
+            ))
+        })
         .collect();
     let peers = ((photo + 1)..pending.len())
-        .filter_map(|other| Some((other, pair_structure(score, this, &pending[other])?)))
+        .filter_map(|other| {
+            Some((
+                other,
+                pair_structure(score, thresholds, this, &pending[other])?,
+            ))
+        })
         .collect();
     ScoredRow {
         photo,
@@ -547,6 +568,7 @@ fn pop_valid<T: Ord>(heap: &mut BinaryHeap<T>, valid: impl Fn(&T) -> bool) -> Op
 /// Joining structure with the smaller file scored against the larger.
 fn pair_structure(
     score: &impl Fn(&Path, &Path) -> Option<(u8, u8)>,
+    thresholds: &LookalikeThresholds,
     left: &LookalikePhoto,
     right: &LookalikePhoto,
 ) -> Option<u8> {
@@ -555,16 +577,17 @@ fn pair_structure(
     } else {
         (right, left)
     };
-    joining_structure(score, &candidate.path, &reference.path)
+    joining_structure(score, thresholds, &candidate.path, &reference.path)
 }
 
 fn joining_structure(
     score: &impl Fn(&Path, &Path) -> Option<(u8, u8)>,
+    thresholds: &LookalikeThresholds,
     candidate: &Path,
     reference: &Path,
 ) -> Option<u8> {
     let (structure, color) = score(candidate, reference)?;
-    if lookalike_joins(structure, color) {
+    if lookalike_joins_with(structure, color, thresholds) {
         Some(structure)
     } else {
         None
