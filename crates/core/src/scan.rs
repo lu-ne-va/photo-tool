@@ -36,19 +36,22 @@ impl Default for MatchOptions {
 
 impl MatchOptions {
     pub fn validate(&self) -> Result<(), String> {
+        if !self.match_lookalikes {
+            return Ok(());
+        }
         let t = &self.lookalike;
-        for (name, value) in [
-            ("structure_join", t.structure_join),
-            ("color_soft", t.color_soft),
-            ("structure_color_waive", t.structure_color_waive),
+        for (label, value) in [
+            ("Structure join", t.structure_join),
+            ("Color soft bar", t.color_soft),
+            ("Structure color-waive", t.structure_color_waive),
         ] {
             if value > 100 {
-                return Err(format!("{name} must be between 0 and 100 (got {value})"));
+                return Err(format!("{label} must be between 0 and 100 (got {value})"));
             }
         }
         if t.structure_color_waive < t.structure_join {
             return Err(format!(
-                "structure_color_waive must be at least structure_join ({} < {})",
+                "Structure color-waive must be at least Structure join ({} < {})",
                 t.structure_color_waive, t.structure_join
             ));
         }

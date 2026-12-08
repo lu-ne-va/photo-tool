@@ -472,7 +472,48 @@ fn create_scan_rejects_waive_below_join() {
     );
     assert_eq!(status, 400, "{}", String::from_utf8_lossy(&bytes));
     let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(body["message"].as_str().unwrap().contains("structure_color_waive"));
+    assert!(body["message"].as_str().unwrap().contains("Structure color-waive"));
+}
+
+#[test]
+fn create_scan_rejects_out_of_range_threshold_with_readable_message() {
+    let server = TestServer::start();
+    let addr = server.addr;
+    let root = server.root.to_str().unwrap();
+    let (status, bytes) = post_scan_body(
+        addr,
+        json!({
+            "root": root,
+            "structureJoin": 256,
+        }),
+    );
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&bytes));
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(body["message"]
+        .as_str()
+        .unwrap()
+        .contains("Structure join"));
+}
+
+#[test]
+fn create_scan_ignores_invalid_thresholds_when_lookalikes_off() {
+    let server = TestServer::start();
+    let addr = server.addr;
+    let root = server.root.to_str().unwrap();
+    let (status, bytes) = post_scan_body(
+        addr,
+        json!({
+            "root": root,
+            "matchLookalikes": false,
+            "structureJoin": 256,
+            "structureColorWaive": 70,
+        }),
+    );
+    assert!(
+        (200..300).contains(&status),
+        "POST /api/scans -> {status} {}",
+        String::from_utf8_lossy(&bytes)
+    );
 }
 
 #[test]

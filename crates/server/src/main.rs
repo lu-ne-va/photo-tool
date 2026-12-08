@@ -83,9 +83,9 @@ impl IntoResponse for ApiError {
 struct ScanMatchOptionsBody {
     match_names: bool,
     match_lookalikes: bool,
-    structure_join: u8,
-    color_soft: u8,
-    structure_color_waive: u8,
+    structure_join: u16,
+    color_soft: u16,
+    structure_color_waive: u16,
 }
 
 impl Default for ScanMatchOptionsBody {
@@ -95,24 +95,43 @@ impl Default for ScanMatchOptionsBody {
         Self {
             match_names: options.match_names,
             match_lookalikes: options.match_lookalikes,
-            structure_join: t.structure_join,
-            color_soft: t.color_soft,
-            structure_color_waive: t.structure_color_waive,
+            structure_join: t.structure_join.into(),
+            color_soft: t.color_soft.into(),
+            structure_color_waive: t.structure_color_waive.into(),
         }
     }
 }
 
-impl From<ScanMatchOptionsBody> for MatchOptions {
-    fn from(body: ScanMatchOptionsBody) -> Self {
-        Self {
-            match_names: body.match_names,
-            match_lookalikes: body.match_lookalikes,
-            lookalike: LookalikeThresholds {
-                structure_join: body.structure_join,
-                color_soft: body.color_soft,
-                structure_color_waive: body.structure_color_waive,
-            },
+impl ScanMatchOptionsBody {
+    fn into_match_options(self) -> Result<MatchOptions, String> {
+        if self.match_lookalikes {
+            for (label, value) in [
+                ("Structure join", self.structure_join),
+                ("Color soft bar", self.color_soft),
+                ("Structure color-waive", self.structure_color_waive),
+            ] {
+                if value > 100 {
+                    return Err(format!("{label} must be between 0 and 100 (got {value})"));
+                }
+            }
+            if self.structure_color_waive < self.structure_join {
+                return Err(format!(
+                    "Structure color-waive must be at least Structure join ({} < {})",
+                    self.structure_color_waive, self.structure_join
+                ));
+            }
         }
+        let options = MatchOptions {
+            match_names: self.match_names,
+            match_lookalikes: self.match_lookalikes,
+            lookalike: LookalikeThresholds {
+                structure_join: self.structure_join as u8,
+                color_soft: self.color_soft as u8,
+                structure_color_waive: self.structure_color_waive as u8,
+            },
+        };
+        options.validate()?;
+        Ok(options)
     }
 }
 
@@ -334,9 +353,9 @@ async fn create_scan(
     State(app): State<App>,
     Json(body): Json<ScanRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let options: MatchOptions = body.match_options.into();
-    options
-        .validate()
+    let options = body
+        .match_options
+        .into_match_options()
         .map_err(ApiError::bad_request)?;
     let requested = PathBuf::from(&body.root);
     let canonical = fs::canonicalize(&requested)
@@ -352,7 +371,11 @@ async fn create_scan(
     let run_id = app.next_run_id.fetch_add(1, Ordering::SeqCst) + 1;
     let run = Arc::new(ScanRun {
         stop: AtomicBool::new(false),
-        progress: Mutex::new(Progress::default()),
+        progress: Mutex::new(Progress {
+            skip_naming: !options.match_names,
+            skip_lookalikes: !options.match_lookalikes,
+            ..Progress::default()
+        }),
         finished: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
         error: Mutex::new(None),

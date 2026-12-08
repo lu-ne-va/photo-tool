@@ -191,12 +191,41 @@ fn lookalike_joins_with_custom_thresholds() {
 
 #[test]
 fn match_options_reject_waive_below_join_and_out_of_range() {
-    let mut opts = MatchOptions::default();
-    opts.lookalike.structure_color_waive = 70; // < 75 join
-    assert!(opts.validate().is_err());
-    opts = MatchOptions::default();
-    opts.lookalike.structure_join = 101;
-    assert!(opts.validate().is_err());
+    assert!(
+        MatchOptions {
+            lookalike: LookalikeThresholds {
+                structure_color_waive: 70,
+                ..LookalikeThresholds::default()
+            },
+            ..MatchOptions::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        MatchOptions {
+            lookalike: LookalikeThresholds {
+                structure_join: 101,
+                ..LookalikeThresholds::default()
+            },
+            ..MatchOptions::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        MatchOptions {
+            match_lookalikes: false,
+            lookalike: LookalikeThresholds {
+                structure_join: 101,
+                structure_color_waive: 70,
+                ..LookalikeThresholds::default()
+            },
+            ..MatchOptions::default()
+        }
+        .validate()
+        .is_ok()
+    );
 }
 
 #[test]

@@ -400,6 +400,30 @@ fn name_keeper_still_adds_nothing_when_a_larger_similar_joins() {
 }
 
 #[test]
+fn custom_thresholds_change_whether_borderline_scores_join() {
+    let photos = vec![photo("a.jpg", 100), photo("b.jpg", 90)];
+    let score = |_c: &Path, _r: &Path| Some((76, 46));
+    let groups = with_lookalike_matches(vec![], &photos, score);
+    assert_eq!(groups.len(), 1);
+
+    let strict = LookalikeThresholds {
+        structure_join: 80,
+        color_soft: 50,
+        structure_color_waive: 90,
+    };
+    let groups_strict = with_lookalike_matches_until(
+        vec![],
+        &photos,
+        score,
+        &strict,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .groups;
+    assert!(groups_strict.is_empty());
+}
+
+#[test]
 fn high_structure_joins_when_color_is_below_the_soft_bar() {
     let photos = vec![
         LookalikePhoto {

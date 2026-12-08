@@ -1,7 +1,8 @@
 import { render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { describe, expect, it, vi } from "vitest"
-import { defaultScanMatchOptions, ScanMatchOptions, type ScanMatchOptionsValue } from "./ScanMatchOptions"
+import { defaultScanMatchOptions, type ScanMatchOptionsValue } from "../scanMatchOptions"
+import { ScanMatchOptions } from "./ScanMatchOptions"
 
 describe("ScanMatchOptions", () => {
   it("disables threshold inputs when lookalikes is unchecked", () => {

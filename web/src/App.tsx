@@ -4,11 +4,8 @@ import { FolderTree, type Folder } from "./components/FolderTree"
 import { GroupDetail, type GroupDetailData } from "./components/GroupDetail"
 import { GroupList, type GroupRow } from "./components/GroupList"
 import { ScanList, type ScanListItem } from "./components/ScanList"
-import {
-  defaultScanMatchOptions,
-  ScanMatchOptions,
-  type ScanMatchOptionsValue,
-} from "./components/ScanMatchOptions"
+import { ScanMatchOptions } from "./components/ScanMatchOptions"
+import { defaultScanMatchOptions, type ScanMatchOptionsValue } from "./scanMatchOptions"
 import { ScanProgress } from "./components/ScanProgress"
 
 type WireGroup = {
@@ -201,6 +198,8 @@ export default function App() {
       stage: "listing",
       stageDone: 0,
       stageTotal: 0,
+      skipNaming: !matchOptions.matchNames,
+      skipLookalikes: !matchOptions.matchLookalikes,
       stopped: false,
       finished: false,
     })
@@ -428,6 +427,13 @@ export default function App() {
 
   return (
     <main className="flex min-h-screen flex-col gap-4 p-4 min-[1200px]:h-screen min-[1200px]:overflow-hidden">
+      {!showPanes && (
+        <ScanMatchOptions
+          value={matchOptions}
+          onChange={setMatchOptions}
+          disabled={scanning || picking}
+        />
+      )}
       <div className="flex flex-wrap items-center gap-3">
         {showPanes ? (
           <button
@@ -465,13 +471,6 @@ export default function App() {
           </>
         )}
       </div>
-      {!showPanes && (
-        <ScanMatchOptions
-          value={matchOptions}
-          onChange={setMatchOptions}
-          disabled={scanning || picking}
-        />
-      )}
       {error && <p role="alert">{error}</p>}
       {(scanning || progress) && (
         <ScanProgress

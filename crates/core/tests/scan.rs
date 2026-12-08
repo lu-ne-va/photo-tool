@@ -1,6 +1,6 @@
 use core::{
     folder_tree, group_detail, groups_for_folder, list_files, open_store, run_scan, Group,
-    MatchOptions, MemberKind,
+    MatchOptions, MemberKind, ScanStage,
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
@@ -572,8 +572,10 @@ fn run_scan_with_names_disabled_skips_name_groups() {
         90,
     );
 
-    let mut options = MatchOptions::default();
-    options.match_names = false;
+    let options = MatchOptions {
+        match_names: false,
+        ..MatchOptions::default()
+    };
     let db = dir.path("cache.sqlite");
     let store = open_store(&db).unwrap();
     let saw_skip_naming = AtomicBool::new(false);
@@ -613,11 +615,14 @@ fn run_scan_with_lookalikes_disabled_sets_skip_flags_and_skips_embedding() {
     save_jpeg(&source, &photo_copy, 95);
     save_jpeg(&source, &root.join("recompressed.jpg"), 40);
 
-    let mut options = MatchOptions::default();
-    options.match_lookalikes = false;
+    let options = MatchOptions {
+        match_lookalikes: false,
+        ..MatchOptions::default()
+    };
     let db = dir.path("cache.sqlite");
     let store = open_store(&db).unwrap();
     let skip_lookalikes_seen = AtomicBool::new(false);
+    let embedding_stage_seen = AtomicBool::new(false);
     let outcome = run_scan(
         &store,
         &root,
@@ -627,10 +632,14 @@ fn run_scan_with_lookalikes_disabled_sets_skip_flags_and_skips_embedding() {
             if progress.skip_lookalikes {
                 skip_lookalikes_seen.store(true, Ordering::SeqCst);
             }
+            if progress.stage == ScanStage::Embedding {
+                embedding_stage_seen.store(true, Ordering::SeqCst);
+            }
         },
     )
     .unwrap();
     assert!(skip_lookalikes_seen.load(Ordering::SeqCst));
+    assert!(!embedding_stage_seen.load(Ordering::SeqCst));
     assert!(outcome.lookalike_unavailable.is_none());
     let groups = store.groups(outcome.scan_id).unwrap();
     assert!(

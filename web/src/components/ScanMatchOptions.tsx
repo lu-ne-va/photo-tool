@@ -1,20 +1,5 @@
 import { Checkbox } from "@/components/ui/checkbox"
-
-export type ScanMatchOptionsValue = {
-  matchNames: boolean
-  matchLookalikes: boolean
-  structureJoin: number
-  colorSoft: number
-  structureColorWaive: number
-}
-
-export const defaultScanMatchOptions: ScanMatchOptionsValue = {
-  matchNames: true,
-  matchLookalikes: true,
-  structureJoin: 75,
-  colorSoft: 45,
-  structureColorWaive: 88,
-}
+import type { ScanMatchOptionsValue } from "../scanMatchOptions"
 
 type ScanMatchOptionsProps = {
   value: ScanMatchOptionsValue
