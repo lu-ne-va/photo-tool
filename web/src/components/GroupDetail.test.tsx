@@ -49,7 +49,7 @@ test("clicking a thumbnail opens that copy, and the row checkbox does not", asyn
   expect(dialog.querySelector("img")).toHaveAttribute("src", "/api/members/1/preview")
   expect(within(dialog).getByText("1 of 3")).toBeInTheDocument()
   expect(within(dialog).queryByText("Generated")).not.toBeInTheDocument()
-  expect(screen.getByRole("button", { name: "Delete selected" })).toBeInTheDocument()
+  expect(screen.getByRole("button", { name: "Delete selected", hidden: true })).toBeInTheDocument()
 })
 
 test("a generated thumbnail is tagged in the list and in the dialog", async () => {
@@ -82,7 +82,7 @@ test("the dialog checkbox shows the same mark as the row", async () => {
     members: detail.members.map((member) => member.id === 1 ? { ...member, checked: true } : member),
   }
   rerender(<GroupDetail detail={checked} onToggle={() => {}} onDelete={() => {}} />)
-  const boxes = screen.getAllByRole("checkbox", { name: "2019/january/photo.jpg" })
+  const boxes = screen.getAllByRole("checkbox", { name: "2019/january/photo.jpg", hidden: true })
   expect(boxes).toHaveLength(2)
   for (const box of boxes) expect(box).toBeChecked()
 })

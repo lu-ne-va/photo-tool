@@ -170,6 +170,19 @@ test("a failed picture stays open when its message is clicked", () => {
   expect(screen.getByText("Generated")).toBeInTheDocument()
 })
 
+test("clicking a disabled arrow does not close the dialog", () => {
+  const { unmount } = render(<Harness />)
+  const previous = screen.getByRole("button", { name: "Previous copy" })
+  fireEvent.click(previous.parentElement!)
+  expect(screen.getByRole("dialog")).toBeInTheDocument()
+  unmount()
+
+  render(<Harness initialId={4} />)
+  const next = screen.getByRole("button", { name: "Next copy" })
+  fireEvent.click(next.parentElement!)
+  expect(screen.getByRole("dialog")).toBeInTheDocument()
+})
+
 test("an arrow click moves without closing", async () => {
   const user = userEvent.setup()
   render(<Harness />)

@@ -44,23 +44,25 @@ export function MemberLightbox({ members, openMemberId, onOpenMemberId, onToggle
   const failed = failedId === member.id
 
   return (
-    <Dialog modal={false} open onOpenChange={(nextOpen) => { if (!nextOpen) onClose() }}>
+    <Dialog open onOpenChange={(nextOpen) => { if (!nextOpen) onClose() }}>
       <DialogContent layout="fullscreen" onClick={onClose}>
         <div className="relative flex min-h-0 flex-1 items-center justify-center">
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            aria-label="Previous copy"
-            disabled={index === 0}
-            className="absolute left-3 text-white"
-            onClick={keepOpen(() => {
-              const previous = members[index - 1]
-              if (previous) onOpenMemberId(previous.id)
-            })}
-          >
-            <ChevronLeft />
-          </Button>
+          <div className="absolute left-3" onClick={keepOpen()}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label="Previous copy"
+              disabled={index === 0}
+              className="text-white"
+              onClick={keepOpen(() => {
+                const previous = members[index - 1]
+                if (previous) onOpenMemberId(previous.id)
+              })}
+            >
+              <ChevronLeft />
+            </Button>
+          </div>
           {url && (
             <div className="relative max-h-full max-w-[calc(100%-8rem)]" onClick={keepOpen()}>
               {showsGeneratedPreview(member.relativePath) && <GeneratedTag />}
@@ -76,20 +78,22 @@ export function MemberLightbox({ members, openMemberId, onOpenMemberId, onToggle
               )}
             </div>
           )}
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            aria-label="Next copy"
-            disabled={index === members.length - 1}
-            className="absolute right-3 text-white"
-            onClick={keepOpen(() => {
-              const next = members[index + 1]
-              if (next) onOpenMemberId(next.id)
-            })}
-          >
-            <ChevronRight />
-          </Button>
+          <div className="absolute right-3" onClick={keepOpen()}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label="Next copy"
+              disabled={index === members.length - 1}
+              className="text-white"
+              onClick={keepOpen(() => {
+                const next = members[index + 1]
+                if (next) onOpenMemberId(next.id)
+              })}
+            >
+              <ChevronRight />
+            </Button>
+          </div>
         </div>
         <div className="flex items-start gap-3 px-4 pb-4" onClick={keepOpen()}>
           <Checkbox
