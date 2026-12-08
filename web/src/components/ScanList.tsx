@@ -9,9 +9,10 @@ export type ScanListItem = {
 type ScanListProps = {
   scans: ScanListItem[]
   onSelect: (id: number) => void
+  disabled?: boolean
 }
 
-export function ScanList({ scans, onSelect }: ScanListProps) {
+export function ScanList({ scans, onSelect, disabled = false }: ScanListProps) {
   if (scans.length === 0) {
     return <p className="text-sm text-muted-foreground">No saved scans yet.</p>
   }
@@ -21,7 +22,8 @@ export function ScanList({ scans, onSelect }: ScanListProps) {
         <li key={scan.id}>
           <button
             type="button"
-            className="flex w-full flex-col rounded-md border px-3 py-2 text-left hover:bg-muted"
+            className="flex w-full flex-col rounded-md border px-3 py-2 text-left hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+            disabled={disabled}
             onClick={() => onSelect(scan.id)}
           >
             <span className="font-medium">{scan.folderName}</span>

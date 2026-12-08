@@ -39,6 +39,41 @@ test("reload shows saved scans and does not open panes", async () => {
   )
 })
 
+test("saved scans are not selectable while a scan is in progress", async () => {
+  const inProgress = {
+    filesSeen: 1,
+    filesHashed: 0,
+    photosCompared: 0,
+    skipped: 0,
+    stopped: false,
+    finished: false,
+  }
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith("/api/scans") && init?.method !== "POST") {
+        return json({
+          scans: [{ id: 9, folderName: "Saved", finishedAtMs: 0, root: "/saved" }],
+        })
+      }
+      if (url.endsWith("/api/pick-folder") && init?.method === "POST") return json({ path: "/photos" })
+      if (url.endsWith("/api/scans") && init?.method === "POST") return json({ runId: 7 })
+      if (url.endsWith("/api/runs/7")) return json(inProgress)
+      return new Response("missing", { status: 404 })
+    }),
+  )
+
+  const user = userEvent.setup()
+  mountApp(<App />)
+  await user.click(screen.getByRole("button", { name: "Choose folder" }))
+  await user.click(screen.getByRole("button", { name: "Scan" }))
+  const saved = await screen.findByRole("button", { name: /Saved/ })
+  expect(saved).toBeDisabled()
+  await user.click(saved)
+  expect(screen.queryByRole("region", { name: "Folders" })).not.toBeInTheDocument()
+})
+
 test("clicking a saved scan loads folders like a finished run", async () => {
   vi.stubGlobal(
     "fetch",

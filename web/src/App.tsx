@@ -94,7 +94,15 @@ export default function App() {
     let opened = false
     const tick = async () => {
       const response = await fetch(`/api/runs/${runId}`)
-      if (!active || !response.ok) return
+      if (!active) return
+      if (!response.ok) {
+        if (response.status === 404) {
+          setError("Scan run not found")
+          setScanning(false)
+          setStopping(false)
+        }
+        return
+      }
       const snapshot = (await response.json()) as ScanSnapshot
       if (!active) return
       if (snapshot.error) {
@@ -227,9 +235,11 @@ export default function App() {
     setPreviewMemberId(null)
     setTrashErrors([])
     setProgress(null)
+    void refreshScans()
   }
 
   async function openSavedScan(scanId: number) {
+    if (scanning) return
     folderSelection.current += 1
     groupSelection.current += 1
     setError(null)
@@ -457,6 +467,7 @@ export default function App() {
           <h2 className="text-sm font-medium">Saved scans</h2>
           <ScanList
             scans={scans}
+            disabled={scanning}
             onSelect={(id) => {
               void openSavedScan(id)
             }}

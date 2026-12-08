@@ -380,26 +380,6 @@ impl Store {
             .map(PathBuf::from)
     }
 
-    pub fn scope_id(&self, root: &Path) -> Result<i64, StoreError> {
-        let root = canonical_root(root)?;
-        if let Some(id) = self.lookup_latest_scan_for_root(&root)? {
-            return Ok(id);
-        }
-        let finished_at_ms = now_ms();
-        self.conn
-            .execute(
-                "INSERT INTO scan (root, folder_name, finished_at_ms, stopped)
-                 VALUES (?1, ?2, ?3, 0)",
-                params![
-                    path_text(&root),
-                    folder_name_from_root(&root),
-                    finished_at_ms,
-                ],
-            )
-            .map_err(sqlite_error)?;
-        Ok(self.conn.last_insert_rowid())
-    }
-
     pub fn groups(&self, scan_id: i64) -> Result<Vec<Group>, StoreError> {
         let mut group_stmt = self
             .conn
@@ -558,17 +538,6 @@ impl Store {
                 Err(err)
             }
         }
-    }
-
-    fn lookup_latest_scan_for_root(&self, root: &Path) -> Result<Option<i64>, StoreError> {
-        self.conn
-            .query_row(
-                "SELECT id FROM scan WHERE root = ?1 ORDER BY finished_at_ms DESC LIMIT 1",
-                params![path_text(root)],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sqlite_error)
     }
 
     fn insert_finished_scan(
@@ -848,7 +817,6 @@ fn migrate_legacy_scope_inner(conn: &Connection) -> Result<(), StoreError> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(sqlite_error)?;
 
-    let mut scope_to_scan = std::collections::HashMap::new();
     let base_ms = now_ms();
     for (index, (scope_id, root, stopped, files_seen, files_hashed, photos_compared, photos_matched, skipped)) in
         scopes.into_iter().enumerate()
@@ -859,10 +827,11 @@ fn migrate_legacy_scope_inner(conn: &Connection) -> Result<(), StoreError> {
         let root_path = PathBuf::from(&root);
         conn.execute(
             "INSERT INTO scan (
-                root, folder_name, finished_at_ms, stopped,
+                id, root, folder_name, finished_at_ms, stopped,
                 files_seen, files_hashed, photos_compared, photos_matched, skipped
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
+                scope_id,
                 root,
                 folder_name_from_root(&root_path),
                 finished_at_ms,
@@ -875,7 +844,6 @@ fn migrate_legacy_scope_inner(conn: &Connection) -> Result<(), StoreError> {
             ],
         )
         .map_err(sqlite_error)?;
-        scope_to_scan.insert(scope_id, conn.last_insert_rowid());
     }
 
     if table_exists(conn, "duplicate_group")? && table_has_column(conn, "duplicate_group", "scope_id")? {
@@ -894,13 +862,6 @@ fn migrate_legacy_scope_inner(conn: &Connection) -> Result<(), StoreError> {
              ALTER TABLE duplicate_group_new RENAME TO duplicate_group;",
         )
         .map_err(sqlite_error)?;
-        for (scope_id, scan_id) in &scope_to_scan {
-            conn.execute(
-                "UPDATE duplicate_group SET scan_id = ?1 WHERE scan_id = ?2",
-                params![scan_id, scope_id],
-            )
-            .map_err(sqlite_error)?;
-        }
     }
 
     if table_exists(conn, "folder")? && table_has_column(conn, "folder", "scope_id")? {
@@ -921,13 +882,6 @@ fn migrate_legacy_scope_inner(conn: &Connection) -> Result<(), StoreError> {
              ALTER TABLE folder_new RENAME TO folder;",
         )
         .map_err(sqlite_error)?;
-        for (scope_id, scan_id) in &scope_to_scan {
-            conn.execute(
-                "UPDATE folder SET scan_id = ?1 WHERE scan_id = ?2",
-                params![scan_id, scope_id],
-            )
-            .map_err(sqlite_error)?;
-        }
     }
 
     conn.execute("DROP TABLE IF EXISTS scope", [])

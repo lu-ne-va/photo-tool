@@ -164,6 +164,7 @@ fn open_store_migrates_scope_groups_into_scan_history() {
     let store = open_store(&db.path()).unwrap();
     let scans = list_saved_scans(&store).unwrap();
     assert_eq!(scans.len(), 1);
+    assert_eq!(scans[0].id, 1);
     assert_eq!(scans[0].root, PathBuf::from(root));
     assert_eq!(scans[0].folder_name, "Library");
 
@@ -171,6 +172,82 @@ fn open_store_migrates_scope_groups_into_scan_history() {
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].members.len(), 1);
     assert_eq!(groups[0].members[0].kind, MemberKind::Exact);
+}
+
+#[test]
+fn migrate_legacy_scope_preserves_non_contiguous_scope_ids() {
+    let db = TempDb::new();
+    fs::create_dir_all(db.path().parent().unwrap()).unwrap();
+    let root_a = "/Volumes/Alpha/Photos";
+    let root_b = "/Volumes/Beta/Archive";
+    {
+        let conn = rusqlite::Connection::open(&db.path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE scope (
+                id INTEGER PRIMARY KEY,
+                root TEXT NOT NULL UNIQUE,
+                stopped INTEGER NOT NULL DEFAULT 0,
+                files_seen INTEGER NOT NULL DEFAULT 0,
+                files_hashed INTEGER NOT NULL DEFAULT 0,
+                photos_compared INTEGER NOT NULL DEFAULT 0,
+                photos_matched INTEGER NOT NULL DEFAULT 0,
+                skipped INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE duplicate_group (
+                id INTEGER PRIMARY KEY,
+                scope_id INTEGER NOT NULL,
+                largest_path TEXT NOT NULL,
+                reclaimable_bytes INTEGER NOT NULL,
+                position INTEGER NOT NULL
+            );
+            CREATE TABLE group_member (
+                id INTEGER PRIMARY KEY,
+                group_id INTEGER NOT NULL,
+                path TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                percent INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                checked INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE folder (
+                id INTEGER PRIMARY KEY,
+                scope_id INTEGER NOT NULL,
+                parent_id INTEGER,
+                rel_path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                UNIQUE (scope_id, rel_path)
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO scope (id, root, stopped) VALUES (2, ?1, 0), (5, ?2, 0)",
+            params![root_a, root_b],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO duplicate_group (scope_id, largest_path, reclaimable_bytes, position)
+             VALUES (2, ?1, 10, 0), (5, ?2, 20, 0)",
+            params![format!("{root_a}/a.jpg"), format!("{root_b}/x.jpg")],
+        )
+        .unwrap();
+    }
+
+    let store = open_store(&db.path()).unwrap();
+    let scans = list_saved_scans(&store).unwrap();
+    assert_eq!(scans.len(), 2);
+    let scan_a = scans.iter().find(|s| s.id == 2).expect("scope 2 scan");
+    let scan_b = scans.iter().find(|s| s.id == 5).expect("scope 5 scan");
+    assert_eq!(scan_a.root, PathBuf::from(root_a));
+    assert_eq!(scan_b.root, PathBuf::from(root_b));
+
+    let groups_a = store.groups(2).unwrap();
+    let groups_b = store.groups(5).unwrap();
+    assert_eq!(groups_a.len(), 1);
+    assert_eq!(groups_b.len(), 1);
+    assert!(groups_a[0].largest_path.to_string_lossy().ends_with("a.jpg"));
+    assert!(groups_b[0].largest_path.to_string_lossy().ends_with("x.jpg"));
 }
 
 #[test]

@@ -19,6 +19,20 @@ test("shows folder name and formatted finished time", () => {
   expect(screen.getByText(formatFinishedAtMs(1_700_000_000_000))).toBeInTheDocument()
 })
 
+test("disabled rows do not call onSelect", async () => {
+  const onSelect = vi.fn()
+  const user = userEvent.setup()
+  render(
+    <ScanList
+      scans={[{ id: 9, folderName: "Photos", finishedAtMs: 0 }]}
+      disabled
+      onSelect={onSelect}
+    />,
+  )
+  await user.click(screen.getByRole("button", { name: /Photos/ }))
+  expect(onSelect).not.toHaveBeenCalled()
+})
+
 test("clicking a row calls onSelect with the scan id", async () => {
   const onSelect = vi.fn()
   const user = userEvent.setup()

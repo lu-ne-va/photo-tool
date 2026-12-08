@@ -422,6 +422,7 @@ fn failed_rescan_returns_an_error_instead_of_the_previous_review() {
     let root = server.root.to_str().unwrap();
     let run_id = post_scan(addr, root);
     let _ = wait_for_copies(addr, run_id);
+    let first_scan_id = scan_id_from_progress(&get_json(addr, &format!("/api/runs/{run_id}")));
 
     fs::remove_dir_all(&server.root).unwrap();
     fs::write(&server.root, b"not-a-directory").unwrap();
@@ -450,4 +451,9 @@ fn failed_rescan_returns_an_error_instead_of_the_previous_review() {
         }
         thread::sleep(Duration::from_millis(30));
     }
+
+    let list = get_json(addr, "/api/scans");
+    let scans = list["scans"].as_array().unwrap();
+    assert_eq!(scans.len(), 1);
+    assert_eq!(scans[0]["id"], json!(first_scan_id));
 }
