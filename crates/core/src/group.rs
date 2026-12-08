@@ -151,7 +151,9 @@ pub fn assemble_groups(
         if files.len() < 2 {
             continue;
         }
-        groups.push(finish_group(&files, &score));
+        if let Some(group) = finish_group(&files, &score) {
+            groups.push(group);
+        }
     }
     groups.sort_by(|a, b| {
         b.reclaimable_bytes
@@ -217,34 +219,65 @@ fn reference_index(files: &[Item]) -> usize {
     best
 }
 
-fn finish_group(files: &[Item], score: &impl Fn(&Path, &Path) -> Option<u8>) -> Group {
+fn finish_group(files: &[Item], score: &impl Fn(&Path, &Path) -> Option<u8>) -> Option<Group> {
     let reference = &files[reference_index(files)];
     let reference_path = reference.path.clone();
     let reference_size = reference.size;
     let reference_hash = reference.hash.clone();
 
-    let mut members = Vec::with_capacity(files.len());
+    let mut hashes = Vec::new();
     for file in files {
-        let (percent, kind) = if file.hash == reference_hash {
-            (100, MemberKind::Exact)
-        } else {
-            let percent = score(&file.path, &reference_path).unwrap_or(0);
-            (percent, MemberKind::Similar)
-        };
-        members.push(Member {
-            path: file.path.clone(),
-            size: file.size,
-            percent,
-            kind,
-        });
+        if !hashes.iter().any(|hash| hash == &file.hash) {
+            hashes.push(file.hash.clone());
+        }
+    }
+
+    let mut members = Vec::with_capacity(files.len());
+    for hash in &hashes {
+        let exact = hash == &reference_hash;
+        let cluster: Vec<&Item> = files.iter().filter(|file| &file.hash == hash).collect();
+        // A None score does not qualify a file. One file at or above the cutoff keeps its exact-hash cluster.
+        if !exact && !cluster_meets_cutoff(&cluster, &reference_path, score) {
+            continue;
+        }
+        for file in cluster {
+            let (percent, kind) = if exact {
+                (100, MemberKind::Exact)
+            } else {
+                let percent = score(&file.path, &reference_path).unwrap_or(0);
+                (percent, MemberKind::Similar)
+            };
+            members.push(Member {
+                path: file.path.clone(),
+                size: file.size,
+                percent,
+                kind,
+            });
+        }
+    }
+    if members.len() < 2 {
+        return None;
     }
     members.sort_by(|a, b| b.percent.cmp(&a.percent).then_with(|| a.path.cmp(&b.path)));
     let total: u64 = members.iter().map(|member| member.size).sum();
-    Group {
+    Some(Group {
         largest_path: reference_path,
         members,
         reclaimable_bytes: total - reference_size,
-    }
+    })
+}
+
+fn cluster_meets_cutoff(
+    cluster: &[&Item],
+    largest_path: &Path,
+    score: &impl Fn(&Path, &Path) -> Option<u8>,
+) -> bool {
+    cluster.iter().any(|file| {
+        matches!(
+            score(&file.path, largest_path),
+            Some(percent) if percent >= JOIN_PERCENT
+        )
+    })
 }
 
 fn find(parent: &mut [usize], mut index: usize) -> usize {

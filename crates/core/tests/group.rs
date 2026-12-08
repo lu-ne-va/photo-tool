@@ -97,6 +97,48 @@ fn score_80_against_big(_candidate: &Path, reference: &Path) -> Option<u8> {
 }
 
 #[test]
+fn chained_merge_drops_photo_under_70_against_emitted_largest() {
+    // S scores 95 against M and 40 against R. M scores 90 against R. R is largest.
+    // S must not remain in R's group at 40.
+    let exact = vec![
+        ExactGroup {
+            hash: ContentHash("R".to_string()),
+            size: 3000,
+            paths: vec![PathBuf::from("a/R.jpg"), PathBuf::from("b/R-copy.jpg")],
+        },
+        ExactGroup {
+            hash: ContentHash("M".to_string()),
+            size: 2000,
+            paths: vec![PathBuf::from("a/M.jpg"), PathBuf::from("b/M-copy.jpg")],
+        },
+    ];
+    let photos = vec![photo("a/M.jpg", 2000, "M"), photo("s/S.jpg", 1000, "S")];
+    let groups = assemble_groups(exact, &photos, |candidate, reference| {
+        let candidate = candidate.file_name().unwrap();
+        let reference = reference.file_name().unwrap();
+        match (candidate.to_str(), reference.to_str()) {
+            (Some("S.jpg"), Some("M.jpg")) => Some(95),
+            (Some("S.jpg"), Some("R.jpg")) => Some(40),
+            (Some("M.jpg"), Some("R.jpg")) => Some(90),
+            _ => Some(40),
+        }
+    });
+    let group = groups
+        .iter()
+        .find(|group| group.largest_path.ends_with("R.jpg"))
+        .expect("R group");
+    let medium = member(group, "M.jpg");
+    assert_eq!((medium.percent, medium.kind), (90, MemberKind::Similar));
+    assert!(
+        !group
+            .members
+            .iter()
+            .any(|member| member.path.ends_with("S.jpg")),
+        "S scored 40 against R and must not remain"
+    );
+}
+
+#[test]
 fn groups_sort_by_reclaimable_bytes_descending() {
     // group A reclaimable 10, group B reclaimable 50
     let exact = vec![
