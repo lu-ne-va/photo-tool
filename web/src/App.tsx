@@ -44,16 +44,22 @@ export default function App() {
   const [trashErrors, setTrashErrors] = useState<string[]>([])
   const alive = useRef(true)
   const scopeRef = useRef<number | null>(null)
+  const folderSelection = useRef(0)
+  const groupSelection = useRef(0)
 
   useEffect(() => {
     alive.current = true
     void (async () => {
-      const response = await fetch("/api/settings")
-      if (!alive.current || !response.ok) return
-      const settings = (await response.json()) as { lastRoot: string | null }
-      if (!alive.current || !settings.lastRoot) return
-      setRoot(settings.lastRoot)
-      await beginScan(settings.lastRoot)
+      try {
+        const response = await fetch("/api/settings")
+        if (!alive.current || !response.ok) return
+        const settings = (await response.json()) as { lastRoot: string | null }
+        if (!alive.current || !settings.lastRoot) return
+        setRoot(settings.lastRoot)
+        await beginScan(settings.lastRoot)
+      } catch {
+        if (alive.current) setError("Could not load the last folder")
+      }
     })()
     return () => {
       alive.current = false
@@ -79,6 +85,8 @@ export default function App() {
   }, [scanning, scopeId])
 
   async function beginScan(rootPath: string) {
+    folderSelection.current += 1
+    groupSelection.current += 1
     setScanning(true)
     setShowPanes(false)
     setError(null)
@@ -88,38 +96,41 @@ export default function App() {
     setSelectedFolderId(null)
     setSelectedGroupId(null)
     setPreviewMemberId(null)
-    const response = await fetch("/api/scans", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ root: rootPath }),
-    })
-    if (!alive.current) return
-    if (!response.ok) {
-      const body = (await response.json().catch(() => null)) as { message?: string } | null
-      setError(body?.message ?? "Could not start the scan")
-      setScanning(false)
-      return
+    try {
+      const response = await fetch("/api/scans", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ root: rootPath }),
+      })
+      if (!alive.current) return
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as { message?: string } | null
+        setError(body?.message ?? "Could not start the scan")
+        return
+      }
+      const created = (await response.json()) as { scopeId: number }
+      if (!alive.current) return
+      scopeRef.current = created.scopeId
+      setScopeId(created.scopeId)
+      const foldersResponse = await fetch(`/api/scopes/${created.scopeId}/folders`)
+      if (!alive.current) return
+      if (!foldersResponse.ok) {
+        setError("Could not load folders")
+        return
+      }
+      const nextFolders = (await foldersResponse.json()) as Folder[]
+      const progressResponse = await fetch(`/api/scans/${created.scopeId}`)
+      if (!alive.current) return
+      if (progressResponse.ok) {
+        setProgress((await progressResponse.json()) as ScanSnapshot)
+      }
+      setFolders(nextFolders)
+      setShowPanes(true)
+    } catch {
+      if (alive.current) setError("Could not start the scan")
+    } finally {
+      if (alive.current) setScanning(false)
     }
-    const created = (await response.json()) as { scopeId: number }
-    if (!alive.current) return
-    scopeRef.current = created.scopeId
-    setScopeId(created.scopeId)
-    const foldersResponse = await fetch(`/api/scopes/${created.scopeId}/folders`)
-    if (!alive.current) return
-    if (!foldersResponse.ok) {
-      setError("Could not load folders")
-      setScanning(false)
-      return
-    }
-    const nextFolders = (await foldersResponse.json()) as Folder[]
-    const progressResponse = await fetch(`/api/scans/${created.scopeId}`)
-    if (!alive.current) return
-    if (progressResponse.ok) {
-      setProgress((await progressResponse.json()) as ScanSnapshot)
-    }
-    setFolders(nextFolders)
-    setShowPanes(true)
-    setScanning(false)
   }
 
   async function stopScan() {
@@ -129,26 +140,48 @@ export default function App() {
   }
 
   async function selectFolder(id: number) {
+    const token = ++folderSelection.current
+    groupSelection.current += 1
     setSelectedFolderId(id)
     setSelectedGroupId(null)
     setDetail(null)
     setPreviewMemberId(null)
     setTrashErrors([])
-    const response = await fetch(`/api/folders/${id}/groups`)
-    if (!response.ok) return
-    const wire = (await response.json()) as WireGroup[]
-    setGroups(wire.map(toGroupRow))
+    setGroups([])
+    try {
+      const response = await fetch(`/api/folders/${id}/groups`)
+      if (!alive.current || token !== folderSelection.current) return
+      if (!response.ok) {
+        setGroups([])
+        return
+      }
+      const wire = (await response.json()) as WireGroup[]
+      if (!alive.current || token !== folderSelection.current) return
+      setGroups(wire.map(toGroupRow))
+    } catch {
+      if (!alive.current || token !== folderSelection.current) return
+      setGroups([])
+    }
   }
 
   async function selectGroup(id: number) {
+    const token = ++groupSelection.current
     const row = groups.find((group) => group.id === id)
     setSelectedGroupId(id)
     setTrashErrors([])
+    setDetail(null)
     if (row) setPreviewMemberId(row.thumbMemberId)
-    const response = await fetch(`/api/groups/${id}`)
-    if (!response.ok) return
-    const next = (await response.json()) as GroupDetailData
-    setDetail(next)
+    else setPreviewMemberId(null)
+    try {
+      const response = await fetch(`/api/groups/${id}`)
+      if (!alive.current || token !== groupSelection.current) return
+      if (!response.ok) return
+      const next = (await response.json()) as GroupDetailData
+      if (!alive.current || token !== groupSelection.current) return
+      setDetail(next)
+    } catch {
+      if (!alive.current || token !== groupSelection.current) return
+    }
   }
 
   async function markResolved() {
@@ -182,28 +215,38 @@ export default function App() {
 
   async function confirmDelete() {
     if (!detail || selectedFolderId === null) return
+    const folderToken = folderSelection.current
+    const groupToken = groupSelection.current
+    const folderId = selectedFolderId
+    const groupId = detail.groupId
     const memberIds = detail.members.filter((member) => member.checked).map((member) => member.id)
-    const response = await fetch(`/api/groups/${detail.groupId}/trash`, {
+    const response = await fetch(`/api/groups/${groupId}/trash`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ memberIds }),
     })
-    if (!response.ok) return
+    if (!alive.current || !response.ok || folderToken !== folderSelection.current) return
     const result = (await response.json()) as TrashResult
     setTrashErrors(result.errors.map((item) => item.message))
     setDialogOpen(false)
-    const again = await fetch(`/api/groups/${detail.groupId}`)
-    if (again.status === 404) {
-      setDetail(null)
-      setSelectedGroupId(null)
-      setPreviewMemberId(null)
-    } else if (again.ok) {
-      setDetail((await again.json()) as GroupDetailData)
+    const again = await fetch(`/api/groups/${groupId}`)
+    if (alive.current && groupToken === groupSelection.current) {
+      if (again.status === 404) {
+        setDetail(null)
+        setSelectedGroupId(null)
+        setPreviewMemberId(null)
+      } else if (again.ok) {
+        setDetail((await again.json()) as GroupDetailData)
+      }
     }
-    const groupsResponse = await fetch(`/api/folders/${selectedFolderId}/groups`)
-    if (groupsResponse.ok) {
-      setGroups(((await groupsResponse.json()) as WireGroup[]).map(toGroupRow))
+    if (!alive.current || folderToken !== folderSelection.current) return
+    const groupsResponse = await fetch(`/api/folders/${folderId}/groups`)
+    if (!alive.current || folderToken !== folderSelection.current) return
+    if (!groupsResponse.ok) {
+      setGroups([])
+      return
     }
+    setGroups(((await groupsResponse.json()) as WireGroup[]).map(toGroupRow))
     if (scopeRef.current !== null) {
       const foldersResponse = await fetch(`/api/scopes/${scopeRef.current}/folders`)
       if (foldersResponse.ok) setFolders((await foldersResponse.json()) as Folder[])
