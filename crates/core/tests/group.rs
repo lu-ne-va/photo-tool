@@ -1,0 +1,116 @@
+use core::{assemble_groups, ContentHash, ExactGroup, Group, Member, MemberKind, ScoredPhoto};
+use std::path::{Path, PathBuf};
+
+fn member<'a>(group: &'a Group, name: &str) -> &'a Member {
+    group
+        .members
+        .iter()
+        .find(|m| m.path.ends_with(name))
+        .unwrap_or_else(|| panic!("missing {name}"))
+}
+
+fn photo(path: &str, size: u64, hash: &str) -> ScoredPhoto {
+    ScoredPhoto {
+        path: PathBuf::from(path),
+        size,
+        hash: ContentHash(hash.to_string()),
+    }
+}
+
+/// Equal-size copies: the reference is the lexicographically first path.
+/// `a/big.jpg` sorts before `b/big-copy.jpg`, so the reference is big.jpg.
+fn big_exact_group() -> ExactGroup {
+    ExactGroup {
+        hash: ContentHash("H".to_string()),
+        size: 1000,
+        paths: vec![PathBuf::from("a/big.jpg"), PathBuf::from("b/big-copy.jpg")],
+    }
+}
+
+#[test]
+fn exact_copy_is_100_and_lookalike_uses_score_against_largest() {
+    // exact group: big.jpg and big-copy.jpg, hash H, sizes 1000
+    // small.jpg scores 81 against big.jpg and cannot join via big-copy alone
+    let exact = vec![big_exact_group()];
+    let small = photo("c/small.jpg", 250, "S");
+    let groups = assemble_groups(exact, &[small], |c, r| {
+        if c.ends_with("small.jpg") && r.ends_with("big.jpg") {
+            Some(81)
+        } else {
+            Some(40)
+        }
+    });
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].largest_path.file_name().unwrap(), "big.jpg");
+    let copy = member(&groups[0], "big-copy.jpg");
+    assert_eq!((copy.percent, copy.kind), (100, MemberKind::Exact));
+    let similar = member(&groups[0], "small.jpg");
+    assert_eq!((similar.percent, similar.kind), (81, MemberKind::Similar));
+}
+
+#[test]
+fn photo_under_70_against_largest_stays_out_even_if_it_matches_another_member() {
+    let exact = vec![big_exact_group()];
+    let intruder = photo("c/intruder.jpg", 250, "I");
+    let groups = assemble_groups(exact, &[intruder], |_c, r| {
+        if r.ends_with("big.jpg") {
+            Some(69)
+        } else {
+            Some(95)
+        }
+    });
+    assert!(!groups[0]
+        .members
+        .iter()
+        .any(|m| m.path.ends_with("intruder.jpg")));
+}
+
+#[test]
+fn smaller_exact_pair_joins_the_larger_group_as_similar() {
+    // small-a and small-b share hash S and both score 80 against big.jpg
+    let exact = vec![
+        big_exact_group(),
+        ExactGroup {
+            hash: ContentHash("S".to_string()),
+            size: 200,
+            paths: vec![PathBuf::from("small-a.jpg"), PathBuf::from("small-b.jpg")],
+        },
+    ];
+    let photos = vec![
+        photo("small-a.jpg", 200, "S"),
+        photo("small-b.jpg", 200, "S"),
+    ];
+    let groups = assemble_groups(exact, &photos, score_80_against_big);
+    assert_eq!(groups.len(), 1);
+    for name in ["small-a.jpg", "small-b.jpg"] {
+        let m = member(&groups[0], name);
+        assert_eq!((m.percent, m.kind), (80, MemberKind::Similar));
+    }
+}
+
+fn score_80_against_big(_candidate: &Path, reference: &Path) -> Option<u8> {
+    if reference.ends_with("big.jpg") {
+        Some(80)
+    } else {
+        Some(40)
+    }
+}
+
+#[test]
+fn groups_sort_by_reclaimable_bytes_descending() {
+    // group A reclaimable 10, group B reclaimable 50
+    let exact = vec![
+        ExactGroup {
+            hash: ContentHash("A".to_string()),
+            size: 10,
+            paths: vec![PathBuf::from("a1.jpg"), PathBuf::from("a2.jpg")],
+        },
+        ExactGroup {
+            hash: ContentHash("B".to_string()),
+            size: 50,
+            paths: vec![PathBuf::from("b1.jpg"), PathBuf::from("b2.jpg")],
+        },
+    ];
+    let groups = assemble_groups(exact, &[], |_, _| None);
+    assert!(groups[0].reclaimable_bytes > groups[1].reclaimable_bytes);
+}
