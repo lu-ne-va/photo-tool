@@ -1,5 +1,5 @@
 import { expect, test } from "vitest"
-import { showsGeneratedPreview } from "./photos"
+import { isVideoPath, showsGeneratedPreview } from "./photos"
 
 test("browser-shown photos are not generated previews", () => {
   for (const path of ["a.jpg", "a.JPEG", "a.jpeg", "a.png", "a.gif", "a.webp", "a.bmp"]) {
@@ -16,4 +16,10 @@ test("other photos are generated previews", () => {
 test("files that are not photos are not generated previews", () => {
   expect(showsGeneratedPreview("clip.mp4")).toBe(false)
   expect(showsGeneratedPreview("notes.txt")).toBe(false)
+})
+
+test("video paths are recognized for playback", () => {
+  expect(isVideoPath("clips/movie.mp4")).toBe(true)
+  expect(isVideoPath("IMG.MOV")).toBe(true)
+  expect(isVideoPath("photo.jpg")).toBe(false)
 })

@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::Uri;
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -614,18 +615,22 @@ async fn thumb(
 
 async fn preview(
     State(app): State<App>,
+    headers: HeaderMap,
     AxumPath(member_id): AxumPath<i64>,
 ) -> Result<Response, ApiError> {
     let database = app.database.clone();
     let store = Arc::clone(&app.store);
-    let (bytes, content_type) = blocking(move || {
+    let (path, content_type) = blocking(move || {
         let _guard = store.lock().expect("store lock");
         let (path, _scan_id) = member_location(&database, member_id)?;
         let content_type = content_type_for(&path);
-        let bytes = read_file(&path)?;
-        Ok((bytes, content_type))
+        Ok((path, content_type))
     })
     .await?;
+    if is_video_file(&path) {
+        return stream_file(path, content_type, headers.get(header::RANGE)).await;
+    }
+    let bytes = blocking(move || read_file(&path)).await?;
     Ok(bytes_response(bytes, content_type))
 }
 
@@ -792,8 +797,121 @@ fn content_type_for(path: &Path) -> &'static str {
         Some("bmp") => "image/bmp",
         Some("tif" | "tiff") => "image/tiff",
         Some("heic" | "heif") => "image/heic",
+        Some("mov") => "video/quicktime",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("avi") => "video/x-msvideo",
         _ => "application/octet-stream",
     }
+}
+
+fn is_video_file(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase())
+            .as_deref(),
+        Some("mov" | "mp4" | "m4v" | "avi" | "mkv" | "webm" | "mpg" | "mpeg" | "3gp" | "mts" | "m2ts")
+    )
+}
+
+fn parse_byte_range(header: &str, len: u64) -> Option<(u64, u64)> {
+    let rest = header.trim().strip_prefix("bytes=")?;
+    let (start, end) = rest.split_once('-')?;
+    if len == 0 {
+        return None;
+    }
+    if start.is_empty() {
+        let suffix: u64 = end.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = len.saturating_sub(suffix);
+        return Some((start, len - 1));
+    }
+    let start: u64 = start.parse().ok()?;
+    if start >= len {
+        return None;
+    }
+    let end = if end.is_empty() {
+        len - 1
+    } else {
+        end.parse::<u64>().ok()?.min(len - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+async fn stream_file(
+    path: PathBuf,
+    content_type: &'static str,
+    range: Option<&axum::http::HeaderValue>,
+) -> Result<Response, ApiError> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    use tokio_util::io::ReaderStream;
+
+    let mut file = tokio::fs::File::open(&path).await.map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            ApiError::not_found(format!("missing {}", path.display()))
+        } else {
+            ApiError::internal(format!("{}: {err}", path.display()))
+        }
+    })?;
+    let len = file
+        .metadata()
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .len();
+    let bounds = match range {
+        None => None,
+        Some(value) => match value.to_str().ok().and_then(|text| parse_byte_range(text, len)) {
+            Some(bounds) => Some(bounds),
+            None => {
+                let mut response = Response::new(Body::empty());
+                *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                response.headers_mut().insert(
+                    header::CONTENT_RANGE,
+                    format!("bytes */{len}").parse().unwrap(),
+                );
+                return Ok(response);
+            }
+        },
+    };
+    if len == 0 {
+        let mut response = Response::new(Body::empty());
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+        headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+        headers.insert(header::CONTENT_LENGTH, "0".parse().unwrap());
+        return Ok(response);
+    }
+    let (start, end, status) = match bounds {
+        Some((start, end)) => (start, end, StatusCode::PARTIAL_CONTENT),
+        None => (0, len - 1, StatusCode::OK),
+    };
+    file.seek(std::io::SeekFrom::Start(start))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let length = end - start + 1;
+    let body = Body::from_stream(ReaderStream::new(file.take(length)));
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+    headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+    headers.insert(
+        header::CONTENT_LENGTH,
+        length.to_string().parse().unwrap(),
+    );
+    if status == StatusCode::PARTIAL_CONTENT {
+        headers.insert(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{len}").parse().unwrap(),
+        );
+    }
+    Ok(response)
 }
 
 fn bytes_response(bytes: Vec<u8>, content_type: &'static str) -> Response {

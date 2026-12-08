@@ -1,4 +1,6 @@
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
+import { Input } from "@/components/ui/input"
 import type { ScanMatchOptionsValue } from "../scanMatchOptions"
 
 type ScanMatchOptionsProps = {
@@ -7,8 +9,7 @@ type ScanMatchOptionsProps = {
   disabled?: boolean
 }
 
-const numberFieldClass =
-  "h-8 w-16 rounded-lg border bg-background px-2 text-sm tabular-nums disabled:cursor-not-allowed disabled:opacity-50"
+const numberFieldClass = "w-16 tabular-nums"
 
 export function ScanMatchOptions({ value, onChange, disabled = false }: ScanMatchOptionsProps) {
   const thresholdsDisabled = disabled || !value.matchLookalikes
@@ -27,17 +28,15 @@ export function ScanMatchOptions({ value, onChange, disabled = false }: ScanMatc
   }
 
   return (
-    <fieldset
-      disabled={disabled}
-      className="flex flex-col gap-3 rounded-xl border bg-card p-4 disabled:opacity-70"
-      aria-label="Scan match options"
-    >
-      <div>
-        <p className="text-sm font-medium">What to compare</p>
-        <p className="mt-1 text-xs leading-5 text-muted-foreground">
+    <Card size="sm" className={disabled ? "opacity-70" : undefined}>
+    <fieldset disabled={disabled} className="contents" aria-label="Scan match options">
+      <CardHeader>
+        <CardTitle className="text-sm">What to compare</CardTitle>
+        <CardDescription>
           Exact copies are always included. Names and lookalikes are optional.
-        </p>
-      </div>
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3">
       <label className="flex items-center gap-2 text-sm">
         <Checkbox
           checked={value.matchNames}
@@ -57,7 +56,7 @@ export function ScanMatchOptions({ value, onChange, disabled = false }: ScanMatc
       <div className="flex flex-col gap-2 pl-6">
         <label className="flex items-center gap-2 text-sm">
           <span className="min-w-0 flex-1">Structure join</span>
-          <input
+          <Input
             type="number"
             className={numberFieldClass}
             aria-label="Structure join"
@@ -70,7 +69,7 @@ export function ScanMatchOptions({ value, onChange, disabled = false }: ScanMatc
         </label>
         <label className="flex items-center gap-2 text-sm">
           <span className="min-w-0 flex-1">Color soft bar</span>
-          <input
+          <Input
             type="number"
             className={numberFieldClass}
             aria-label="Color soft bar"
@@ -83,7 +82,7 @@ export function ScanMatchOptions({ value, onChange, disabled = false }: ScanMatc
         </label>
         <label className="flex items-center gap-2 text-sm">
           <span className="min-w-0 flex-1">Structure color-waive</span>
-          <input
+          <Input
             type="number"
             className={numberFieldClass}
             aria-label="Structure color-waive"
@@ -95,6 +94,8 @@ export function ScanMatchOptions({ value, onChange, disabled = false }: ScanMatc
           />
         </label>
       </div>
+      </CardContent>
     </fieldset>
+    </Card>
   )
 }

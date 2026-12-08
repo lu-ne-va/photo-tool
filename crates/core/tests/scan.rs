@@ -1,6 +1,6 @@
 use core::{
-    folder_tree, group_detail, groups_for_folder, list_files, open_store, run_scan, Group,
-    MatchOptions, MemberKind, ScanStage,
+    ensure_thumbnail, folder_tree, group_detail, groups_for_folder, list_files, open_store, run_scan,
+    Group, MatchOptions, MemberKind, ScanStage,
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
@@ -185,6 +185,23 @@ fn scan_groups_fixture_and_skips_unreadable_and_shortcut() {
         jpeg_thumbnails(&db, outcome.scan_id).is_empty(),
         "a jpeg the browser can show should not get a generated image"
     );
+}
+
+#[test]
+fn jpeg_list_thumbnail_is_a_small_jpeg() {
+    let dir = TempDir::new("jpeg-list-thumb");
+    let jpeg = dir.path("source.jpg");
+    save_jpeg(
+        &RgbImage::from_pixel(2000, 1500, Rgb([10, 20, 30])),
+        &jpeg,
+        95,
+    );
+    let thumb = ensure_thumbnail(&dir.path("cache.sqlite"), 1, 7, &jpeg).unwrap();
+    assert_ne!(thumb, jpeg);
+    let opened = image::open(&thumb).unwrap();
+    assert!(opened.width() <= 500);
+    assert!(opened.height() <= 500);
+    assert!(fs::metadata(&thumb).unwrap().len() < fs::metadata(&jpeg).unwrap().len());
 }
 
 #[test]

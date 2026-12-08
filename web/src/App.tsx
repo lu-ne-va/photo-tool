@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { ChevronLeft, Images } from "lucide-react"
 import { useDefaultLayout } from "react-resizable-panels"
+import { Outlet, useNavigate, useParams, useSearchParams } from "react-router"
+import { scanIdFromParam, searchId } from "./reviewLocation"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
@@ -54,7 +56,6 @@ type TrashResult = { trashed: number[]; errors: TrashError[] }
 
 export default function App() {
   const [root, setRoot] = useState("")
-  const [libraryLabel, setLibraryLabel] = useState("")
   const narrow = useNarrow()
   const orientation = narrow ? "vertical" : "horizontal"
   const homeLayout = useDefaultLayout({
@@ -70,29 +71,33 @@ export default function App() {
     onlySaveAfterUserInteractions: true,
   })
   const [matchOptions, setMatchOptions] = useState<ScanMatchOptionsValue>(defaultScanMatchOptions)
+  const navigate = useNavigate()
+  const { scanId: scanParam } = useParams()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const scanId = scanIdFromParam(scanParam)
+  const folderId = searchId(searchParams, "folder")
+  const groupId = searchId(searchParams, "group")
+  const fileId = searchId(searchParams, "file")
+  const showPanes = scanId !== null
   const [picking, setPicking] = useState(false)
   const [stopping, setStopping] = useState(false)
   const [scanning, setScanning] = useState(false)
-  const [showPanes, setShowPanes] = useState(false)
   const [runId, setRunId] = useState<number | null>(null)
-  const [activeScanId, setActiveScanId] = useState<number | null>(null)
   const [scans, setScans] = useState<ScanListItem[]>([])
   const [progress, setProgress] = useState<ScanSnapshot | null>(null)
   const [folders, setFolders] = useState<Folder[]>([])
-  const [selectedFolderId, setSelectedFolderId] = useState<number | null>(null)
   const [groups, setGroups] = useState<ListedGroup[]>([])
-  const [selectedGroupId, setSelectedGroupId] = useState<number | null>(null)
   const [detail, setDetail] = useState<GroupDetailData | null>(null)
-  const [previewMemberId, setPreviewMemberId] = useState<number | null>(null)
   const [dialogOpen, setDialogOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [trashErrors, setTrashErrors] = useState<string[]>([])
   const alive = useRef(true)
   const runRef = useRef<number | null>(null)
-  const activeScanRef = useRef<number | null>(null)
-  const folderSelection = useRef(0)
-  const groupSelection = useRef(0)
+  const reviewRef = useRef({ scanId, folderId, groupId })
   const stopRequested = useRef(false)
+  reviewRef.current = { scanId, folderId, groupId }
+  const libraryLabel =
+    scans.find((scan) => scan.id === scanId)?.folderName || (root ? libraryName(root) : "")
 
   useEffect(() => {
     alive.current = true
@@ -114,16 +119,97 @@ export default function App() {
   }, [refreshScans])
 
   useEffect(() => {
-    activeScanRef.current = activeScanId
-  }, [activeScanId])
+    if (scanParam !== undefined && scanId === null) {
+      navigate("/", { replace: true })
+    }
+  }, [navigate, scanId, scanParam])
 
-  async function loadFoldersForScan(scanId: number) {
-    const response = await fetch(`/api/scans/${scanId}/folders`)
-    if (!alive.current) return false
-    if (!response.ok) return false
-    setFolders((await response.json()) as Folder[])
-    return true
-  }
+  useEffect(() => {
+    if (scanId === null) {
+      setFolders([])
+      return
+    }
+    let cancelled = false
+    const requestedId = scanId
+    void (async () => {
+      const response = await fetch(`/api/scans/${requestedId}/folders`)
+      if (cancelled || !alive.current) return
+      if (!response.ok) {
+        setError("Could not load folders")
+        setFolders([])
+        navigate("/", { replace: true })
+        return
+      }
+      setFolders((await response.json()) as Folder[])
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [navigate, scanId])
+
+  useEffect(() => {
+    if (folderId === null) {
+      setGroups([])
+      return
+    }
+    let cancelled = false
+    const requestedId = folderId
+    setGroups([])
+    void (async () => {
+      try {
+        const response = await fetch(`/api/folders/${requestedId}/groups`)
+        if (cancelled || !alive.current) return
+        if (!response.ok) {
+          setGroups([])
+          return
+        }
+        const wire = (await response.json()) as WireGroup[]
+        if (cancelled || !alive.current) return
+        setGroups(wire.map(toGroupRow))
+      } catch {
+        if (!cancelled && alive.current) setGroups([])
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [folderId, scanId])
+
+  useEffect(() => {
+    if (groupId === null) {
+      setDetail(null)
+      return
+    }
+    let cancelled = false
+    const requestedId = groupId
+    setDetail(null)
+    void (async () => {
+      try {
+        const response = await fetch(`/api/groups/${requestedId}`)
+        if (cancelled || !alive.current) return
+        if (response.status === 404) {
+          setDetail(null)
+          setSearchParams((prev) => {
+            if (prev.get("group") !== String(requestedId)) return prev
+            const next = new URLSearchParams(prev)
+            next.delete("group")
+            next.delete("file")
+            return next
+          }, { replace: true })
+          return
+        }
+        if (!response.ok) return
+        const next = (await response.json()) as GroupDetailData
+        if (cancelled || !alive.current) return
+        setDetail(next)
+      } catch {
+        if (!cancelled && alive.current) setDetail(null)
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [groupId, scanId])
 
   useEffect(() => {
     if (!scanning || runId === null) return
@@ -144,29 +230,17 @@ export default function App() {
       if (!active) return
       if (snapshot.error) {
         setError(snapshot.error)
-        setShowPanes(false)
         setFolders([])
-        setGroups([])
-        setDetail(null)
         setScanning(false)
+        navigate("/", { replace: true })
         return
       }
       setProgress(snapshot)
       if (!snapshot.finished) return
       if (!opened && snapshot.scanId !== undefined) {
         opened = true
-        setActiveScanId(snapshot.scanId)
-        const ok = await loadFoldersForScan(snapshot.scanId)
-        if (!active) return
-        if (!ok) {
-          setError("Could not load folders")
-          setScanning(false)
-          return
-        }
-        setShowPanes(true)
-        if (!snapshot.stopped) {
-          void refreshScans()
-        }
+        navigate(`/scans/${snapshot.scanId}`)
+        if (!snapshot.stopped) void refreshScans()
       }
       setScanning(false)
       setStopping(false)
@@ -179,7 +253,7 @@ export default function App() {
       active = false
       clearInterval(timer)
     }
-  }, [scanning, runId, refreshScans])
+  }, [scanning, runId, refreshScans, navigate])
 
   async function chooseFolder() {
     setPicking(true)
@@ -204,19 +278,12 @@ export default function App() {
   }
 
   async function beginScan(rootPath: string) {
-    folderSelection.current += 1
-    groupSelection.current += 1
-    setLibraryLabel(libraryName(rootPath))
+    navigate("/", { replace: true })
     setScanning(true)
-    setShowPanes(false)
-    setActiveScanId(null)
     setError(null)
     setTrashErrors([])
     setDetail(null)
     setGroups([])
-    setSelectedFolderId(null)
-    setSelectedGroupId(null)
-    setPreviewMemberId(null)
     stopRequested.current = false
     setStopping(false)
     setProgress({
@@ -268,104 +335,57 @@ export default function App() {
   }
 
   function returnToScans() {
-    folderSelection.current += 1
-    groupSelection.current += 1
-    setActiveScanId(null)
-    setShowPanes(false)
-    setFolders([])
-    setGroups([])
-    setDetail(null)
-    setSelectedFolderId(null)
-    setSelectedGroupId(null)
-    setPreviewMemberId(null)
     setTrashErrors([])
     setProgress(null)
+    navigate("/")
     void refreshScans()
   }
 
-  async function openSavedScan(scanId: number) {
+  function openSavedScan(nextScanId: number) {
     if (scanning) return
-    folderSelection.current += 1
-    groupSelection.current += 1
     setError(null)
     setTrashErrors([])
     setProgress(null)
     setRunId(null)
-    setScanning(false)
     setStopping(false)
-    setDetail(null)
-    setGroups([])
-    setSelectedFolderId(null)
-    setSelectedGroupId(null)
-    setPreviewMemberId(null)
-    setLibraryLabel(scans.find((scan) => scan.id === scanId)?.folderName ?? "Review")
-    setActiveScanId(scanId)
-    const ok = await loadFoldersForScan(scanId)
-    if (!alive.current) return
-    if (!ok) {
-      setError("Could not load folders")
-      setActiveScanId(null)
-      return
-    }
-    setShowPanes(true)
+    navigate(`/scans/${nextScanId}`)
   }
 
-  async function selectFolder(id: number) {
-    const token = ++folderSelection.current
-    groupSelection.current += 1
-    setSelectedFolderId(id)
-    setSelectedGroupId(null)
-    setDetail(null)
-    setPreviewMemberId(null)
+  function selectFolder(id: number) {
     setTrashErrors([])
-    setGroups([])
-    try {
-      const response = await fetch(`/api/folders/${id}/groups`)
-      if (!alive.current || token !== folderSelection.current) return
-      if (!response.ok) {
-        setGroups([])
-        return
-      }
-      const wire = (await response.json()) as WireGroup[]
-      if (!alive.current || token !== folderSelection.current) return
-      setGroups(wire.map(toGroupRow))
-    } catch {
-      if (!alive.current || token !== folderSelection.current) return
-      setGroups([])
-    }
+    setSearchParams({ folder: String(id) })
   }
 
-  async function selectGroup(id: number) {
-    const token = ++groupSelection.current
-    const row = groups.find((group) => group.id === id)
-    setSelectedGroupId(id)
+  function selectGroup(id: number) {
     setTrashErrors([])
-    setDetail(null)
-    if (row) setPreviewMemberId(row.thumbMemberId)
-    else setPreviewMemberId(null)
-    try {
-      const response = await fetch(`/api/groups/${id}`)
-      if (!alive.current || token !== groupSelection.current) return
-      if (!response.ok) return
-      const next = (await response.json()) as GroupDetailData
-      if (!alive.current || token !== groupSelection.current) return
-      setDetail(next)
-    } catch {
-      if (!alive.current || token !== groupSelection.current) return
-    }
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev)
+      next.set("group", String(id))
+      next.delete("file")
+      return next
+    })
+  }
+
+  function selectFile(id: number | null) {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev)
+      if (id === null) next.delete("file")
+      else next.set("file", String(id))
+      return next
+    }, { replace: id === null })
   }
 
   async function refreshActiveFolders() {
-    const scanId = activeScanRef.current
-    if (scanId === null) return
-    const foldersResponse = await fetch(`/api/scans/${scanId}/folders`)
+    const id = reviewRef.current.scanId
+    if (id === null) return
+    const foldersResponse = await fetch(`/api/scans/${id}/folders`)
     if (!foldersResponse.ok) return
     setFolders((await foldersResponse.json()) as Folder[])
   }
 
   async function markResolved() {
-    if (selectedFolderId === null || activeScanRef.current === null) return
-    const response = await fetch(`/api/folders/${selectedFolderId}/resolved`, {
+    if (folderId === null || scanId === null) return
+    const response = await fetch(`/api/folders/${folderId}/resolved`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ resolved: true }),
@@ -393,9 +413,12 @@ export default function App() {
         ),
       },
     )
-    if (selectedFolderId !== null) {
-      const groupsResponse = await fetch(`/api/folders/${selectedFolderId}/groups`)
-      if (groupsResponse.ok) setGroups(((await groupsResponse.json()) as WireGroup[]).map(toGroupRow))
+    const openFolderId = reviewRef.current.folderId
+    if (openFolderId !== null) {
+      const groupsResponse = await fetch(`/api/folders/${openFolderId}/groups`)
+      if (groupsResponse.ok && reviewRef.current.folderId === openFolderId) {
+        setGroups(((await groupsResponse.json()) as WireGroup[]).map(toGroupRow))
+      }
     }
   }
 
@@ -416,34 +439,36 @@ export default function App() {
   }
 
   async function confirmDelete() {
-    if (!detail || selectedFolderId === null) return
-    const folderToken = folderSelection.current
-    const groupToken = groupSelection.current
-    const folderId = selectedFolderId
-    const groupId = detail.groupId
+    if (!detail || folderId === null) return
+    const openFolderId = folderId
+    const openGroupId = detail.groupId
     const memberIds = detail.members.filter((member) => member.checked).map((member) => member.id)
-    const response = await fetch(`/api/groups/${groupId}/trash`, {
+    const response = await fetch(`/api/groups/${openGroupId}/trash`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ memberIds }),
     })
-    if (!alive.current || !response.ok || folderToken !== folderSelection.current) return
+    if (!alive.current || !response.ok || reviewRef.current.folderId !== openFolderId) return
     const result = (await response.json()) as TrashResult
     setTrashErrors(result.errors.map((item) => item.message))
     setDialogOpen(false)
-    const again = await fetch(`/api/groups/${groupId}`)
-    if (alive.current && groupToken === groupSelection.current) {
+    const again = await fetch(`/api/groups/${openGroupId}`)
+    if (alive.current && reviewRef.current.groupId === openGroupId) {
       if (again.status === 404) {
         setDetail(null)
-        setSelectedGroupId(null)
-        setPreviewMemberId(null)
+        setSearchParams((prev) => {
+          const next = new URLSearchParams(prev)
+          next.delete("group")
+          next.delete("file")
+          return next
+        }, { replace: true })
       } else if (again.ok) {
         setDetail((await again.json()) as GroupDetailData)
       }
     }
-    if (!alive.current || folderToken !== folderSelection.current) return
-    const groupsResponse = await fetch(`/api/folders/${folderId}/groups`)
-    if (!alive.current || folderToken !== folderSelection.current) return
+    if (!alive.current || reviewRef.current.folderId !== openFolderId) return
+    const groupsResponse = await fetch(`/api/folders/${openFolderId}/groups`)
+    if (!alive.current || reviewRef.current.folderId !== openFolderId) return
     if (!groupsResponse.ok) {
       setGroups([])
       return
@@ -513,39 +538,33 @@ export default function App() {
           onLayoutChanged={reviewLayout.onLayoutChanged}
         >
           <ResizablePanel id="folders" defaultSize="24%" minSize="16%" className="min-h-0 min-w-0" style={{ overflow: "hidden" }}>
-            <Column label="Folders" title="Folders" meta="Duplicates / files" scroll>
-              <div className="min-w-0 p-1.5">
-                <FolderTree
-                  folders={folders}
-                  selectedId={selectedFolderId}
-                  onSelect={(id) => {
-                    void selectFolder(id)
-                  }}
-                />
-              </div>
+            <Column label="Folders" title="Folders" meta="Duplicates / files">
+              <FolderTree
+                folders={folders}
+                selectedId={folderId}
+                onSelect={selectFolder}
+              />
             </Column>
           </ResizablePanel>
-          <ResizableHandle withHandle />
+          <ResizableHandle />
           <ResizablePanel id="groups" defaultSize="30%" minSize="18%" className="min-h-0 min-w-0" style={{ overflow: "hidden" }}>
             <Column
               label="Groups"
               title="Groups"
-              meta={selectedFolderId === null ? "Pick a folder" : `${groups.length} groups`}
+              meta={folderId === null ? "Pick a folder" : `${groups.length} groups`}
             >
               <GroupList
                 groups={groups}
-                selectedId={selectedGroupId}
-                resolveDisabled={selectedFolderId === null}
-                onSelect={(id) => {
-                  void selectGroup(id)
-                }}
+                selectedId={groupId}
+                resolveDisabled={folderId === null}
+                onSelect={selectGroup}
                 onResolve={() => {
                   void markResolved()
                 }}
               />
             </Column>
           </ResizablePanel>
-          <ResizableHandle withHandle />
+          <ResizableHandle />
           <ResizablePanel id="detail" defaultSize="46%" minSize="24%" className="min-h-0 min-w-0" style={{ overflow: "hidden" }}>
             <section aria-label="Group" className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background">
               <header className="flex shrink-0 items-baseline justify-between gap-3 border-b px-3 py-2.5 sm:px-4">
@@ -555,9 +574,11 @@ export default function App() {
                 </p>
               </header>
               <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-                {detail && previewMemberId !== null ? (
+                {detail ? (
                   <GroupDetail
                     detail={detail}
+                    openMemberId={fileId}
+                    onOpenMemberId={selectFile}
                     onToggle={(memberId, checkedMember) => {
                       void toggleMember(memberId, checkedMember)
                     }}
@@ -620,7 +641,7 @@ export default function App() {
               </ScrollArea>
             </section>
           </ResizablePanel>
-          <ResizableHandle withHandle />
+          <ResizableHandle />
           <ResizablePanel id="history" defaultSize="64%" minSize="30%" className="min-h-0 min-w-0" style={{ overflow: "hidden" }}>
             <Column label="Saved scans" title="Saved scans" meta={scans.length === 0 ? "None yet" : `${scans.length} saved`} scroll>
               <div className="min-w-0 p-3">
@@ -643,6 +664,7 @@ export default function App() {
         onConfirm={() => { void confirmDelete() }}
         onCancel={() => setDialogOpen(false)}
       />
+      <Outlet />
     </main>
   )
 }

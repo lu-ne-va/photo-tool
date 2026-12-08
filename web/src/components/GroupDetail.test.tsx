@@ -45,10 +45,11 @@ test("clicking a thumbnail opens that copy, and the row checkbox does not", asyn
   await user.click(screen.getByRole("checkbox", { name: "2019/january/photo.jpg" }))
   expect(onToggle).toHaveBeenCalledWith(1, true)
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
-  await user.click(screen.getByRole("button", { name: "Open 2019/january/photo.jpg" }))
+  await user.click(screen.getByText("2019/january/photo.jpg"))
   const dialog = screen.getByRole("dialog")
-  expect(dialog.querySelector("img")).toHaveAttribute("src", "/api/members/1/preview")
-  expect(within(dialog).getByText("1 of 3")).toBeInTheDocument()
+  expect(dialog.querySelector("[data-current] img")).toHaveAttribute("src", "/api/members/1/preview")
+  expect(within(dialog).getByText("photo.jpg")).toBeInTheDocument()
+  expect(within(dialog).queryByText(/of \d/)).not.toBeInTheDocument()
   expect(within(dialog).queryByText("Generated")).not.toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Delete selected", hidden: true })).toBeInTheDocument()
 })
@@ -69,9 +70,9 @@ test("a generated thumbnail is tagged in the list and in the dialog", async () =
   expect(tag.className).toMatch(/left-0/)
   await user.click(screen.getByRole("button", { name: "Open raw/photo.heic" }))
   const dialog = screen.getByRole("dialog")
-  expect(dialog.querySelector("img")).toHaveAttribute("src", "/api/members/4/thumb")
+  expect(dialog.querySelector("[data-current] img")).toHaveAttribute("src", "/api/members/4/thumb")
   expect(within(dialog).getByText("Generated")).toBeInTheDocument()
-  expect(within(dialog).getByText("4 of 4")).toBeInTheDocument()
+  expect(within(dialog).getByText("photo.heic")).toBeInTheDocument()
 })
 
 test("the dialog checkbox shows the same mark as the row", async () => {
@@ -93,7 +94,7 @@ test("the open dialog closes when that copy leaves the list", async () => {
   const { rerender } = render(<GroupDetail detail={detail} onToggle={() => {}} onDelete={() => {}} onRename={() => Promise.resolve()} />)
   await user.click(screen.getByRole("button", { name: "Open backup/photo.jpg" }))
   const dialog = screen.getByRole("dialog")
-  expect(within(dialog).getByText("backup/photo.jpg").className).toMatch(/resolved/)
+  expect(within(dialog).getByText("photo.jpg").className).toMatch(/resolved/)
   expect(within(dialog).getByText("Resolved")).toBeInTheDocument()
   rerender(
     <GroupDetail

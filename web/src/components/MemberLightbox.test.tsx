@@ -50,10 +50,11 @@ test("a jpeg opens the original with the row facts and no generated tag", () => 
   const popup = document.querySelector('[data-slot="dialog-content"]')
   expect(popup).toHaveAttribute("data-layout", "fullscreen")
   expect(popup).toHaveClass("inset-0")
-  expect(dialog.querySelector("img")).toHaveAttribute("src", "/api/members/1/preview")
-  expect(within(dialog).getByText("2019/january/photo.jpg")).toBeInTheDocument()
+  expect(dialog.querySelector("[data-current] img")).toHaveAttribute("src", "/api/members/1/preview")
+  expect(within(dialog).getByText("photo.jpg")).toBeInTheDocument()
+  expect(within(dialog).getByText("2019/january")).toBeInTheDocument()
   expect(within(dialog).getByText("4.2 MB · 100% · exact")).toBeInTheDocument()
-  expect(within(dialog).getByText("1 of 4")).toBeInTheDocument()
+  expect(within(dialog).queryByText(/of \d/)).not.toBeInTheDocument()
   expect(
     within(dialog).getByText(
       new Intl.DateTimeFormat("en-US", {
@@ -72,7 +73,7 @@ test("a jpeg opens the original with the row facts and no generated tag", () => 
 test("a heic opens the saved jpeg and shows Generated", () => {
   render(<Harness initialId={4} />)
   const dialog = screen.getByRole("dialog")
-  expect(dialog.querySelector("img")).toHaveAttribute("src", "/api/members/4/thumb")
+  expect(dialog.querySelector("[data-current] img")).toHaveAttribute("src", "/api/members/4/thumb")
   const tag = within(dialog).getByText("Generated")
   expect(tag.className).toMatch(/top-0/)
   expect(tag.className).toMatch(/left-0/)
@@ -81,19 +82,22 @@ test("a heic opens the saved jpeg and shows Generated", () => {
 test("a resolved path stays green and shows Resolved", () => {
   render(<Harness initialId={2} />)
   const dialog = screen.getByRole("dialog")
-  expect(within(dialog).getByText("backup/photo.jpg").className).toMatch(/resolved/)
+  expect(within(dialog).getByText("photo.jpg").className).toMatch(/resolved/)
+  expect(within(dialog).getByText("backup")).toBeInTheDocument()
   expect(within(dialog).getByText("Resolved")).toBeInTheDocument()
-  expect(within(dialog).getByText("2 of 4")).toBeInTheDocument()
 })
 
-test("a video has no picture and no generated tag", () => {
+test("a video opens a playable preview", () => {
   render(<Harness initialId={3} />)
   const dialog = screen.getByRole("dialog")
-  expect(dialog.querySelector("img")).toBeNull()
+  const stage = dialog.querySelector("[data-current]")
+  expect(stage?.querySelector("img")).toBeNull()
+  expect(stage?.querySelector("video")).toHaveAttribute("src", "/api/members/3/preview")
+  expect(stage?.querySelector("video")).toHaveAttribute("poster", "/api/members/3/thumb")
   expect(within(dialog).queryByText("Generated")).not.toBeInTheDocument()
   expect(within(dialog).queryByText("Preview unavailable")).not.toBeInTheDocument()
-  expect(within(dialog).getByText("clips/movie.mp4")).toBeInTheDocument()
-  expect(within(dialog).getByText("3 of 4")).toBeInTheDocument()
+  expect(within(dialog).getByText("movie.mp4")).toBeInTheDocument()
+  expect(within(dialog).getByText("clips")).toBeInTheDocument()
 })
 
 test("the dialog checkbox reports the same toggle as a row", async () => {
@@ -107,7 +111,7 @@ test("the dialog checkbox reports the same toggle as a row", async () => {
 test("a picture that fails to load leaves the facts and the generated tag", () => {
   render(<Harness initialId={4} />)
   const dialog = screen.getByRole("dialog")
-  fireEvent.error(dialog.querySelector("img")!)
+  fireEvent.error(dialog.querySelector("[data-current] img")!)
   expect(within(dialog).getByText("Preview unavailable")).toBeInTheDocument()
   expect(within(dialog).getByText("Generated")).toBeInTheDocument()
   expect(within(dialog).getByRole("checkbox", { name: "raw/photo.heic" })).toBeInTheDocument()
@@ -127,14 +131,14 @@ test("arrows and arrow keys move through the group and stop at the ends", async 
   expect(screen.getByRole("button", { name: "Previous copy" })).toBeDisabled()
   screen.getByRole("button", { name: "Close" }).focus()
   await user.keyboard("{ArrowLeft}")
-  expect(screen.getByText("1 of 4")).toBeInTheDocument()
+  expect(screen.getByText("2019/january")).toBeInTheDocument()
   await user.click(screen.getByRole("button", { name: "Next copy" }))
-  expect(screen.getByText("2 of 4")).toBeInTheDocument()
-  expect(screen.getByText("backup/photo.jpg")).toBeInTheDocument()
+  expect(screen.getByText("backup")).toBeInTheDocument()
+  expect(screen.getByText("photo.jpg")).toBeInTheDocument()
   screen.getByRole("button", { name: "Close" }).focus()
   await user.keyboard("{ArrowRight}")
-  expect(screen.getByText("3 of 4")).toBeInTheDocument()
-  expect(screen.getByText("clips/movie.mp4")).toBeInTheDocument()
+  expect(screen.getByText("movie.mp4")).toBeInTheDocument()
+  expect(screen.getByText("clips")).toBeInTheDocument()
 })
 
 test("the last copy disables next", async () => {
@@ -143,28 +147,35 @@ test("the last copy disables next", async () => {
   expect(screen.getByRole("button", { name: "Next copy" })).toBeDisabled()
   screen.getByRole("button", { name: "Close" }).focus()
   await user.keyboard("{ArrowRight}")
-  expect(screen.getByText("4 of 4")).toBeInTheDocument()
+  expect(screen.getByText("photo.heic")).toBeInTheDocument()
   await user.click(screen.getByRole("button", { name: "Previous copy" }))
-  expect(screen.getByText("3 of 4")).toBeInTheDocument()
+  expect(screen.getByText("movie.mp4")).toBeInTheDocument()
 })
 
 test("the picture, the facts, and the checkbox stay open, and the dark panel closes", async () => {
   const user = userEvent.setup()
   render(<Harness />)
   const dialog = screen.getByRole("dialog")
-  fireEvent.click(dialog.querySelector("img")!)
+  fireEvent.click(dialog.querySelector("[data-current] img")!)
   expect(screen.getByRole("dialog")).toBeInTheDocument()
   fireEvent.click(screen.getByText("4.2 MB · 100% · exact"))
   expect(screen.getByRole("dialog")).toBeInTheDocument()
   await user.click(screen.getByRole("checkbox", { name: "2019/january/photo.jpg" }))
   expect(screen.getByRole("dialog")).toBeInTheDocument()
-  fireEvent.click(document.querySelector('[data-slot="dialog-content"]')!)
+  fireEvent.click(dialog.querySelector("[data-current]")!)
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+})
+
+test("clicking the backdrop under the thumbnails closes the dialog", () => {
+  render(<Harness />)
+  const thumb = screen.getByRole("button", { name: "Show 2019/january/photo.jpg" })
+  fireEvent.click(thumb.parentElement!.parentElement!.parentElement!)
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
 })
 
 test("a failed picture stays open when its message is clicked", () => {
   render(<Harness initialId={4} />)
-  fireEvent.error(screen.getByRole("dialog").querySelector("img")!)
+  fireEvent.error(screen.getByRole("dialog").querySelector("[data-current] img")!)
   fireEvent.click(screen.getByText("Preview unavailable"))
   expect(screen.getByRole("dialog")).toBeInTheDocument()
   expect(screen.getByText("Generated")).toBeInTheDocument()
@@ -204,7 +215,7 @@ test("an arrow click moves without closing", async () => {
   render(<Harness />)
   await user.click(screen.getByRole("button", { name: "Next copy" }))
   expect(screen.getByRole("dialog")).toBeInTheDocument()
-  expect(screen.getByText("2 of 4")).toBeInTheDocument()
+  expect(screen.getByText("backup")).toBeInTheDocument()
 })
 
 test("Escape closes the dialog", async () => {

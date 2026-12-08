@@ -1,4 +1,6 @@
 import { ChevronRight } from "lucide-react"
+import { useListKeyboard } from "../listKeyboard"
+import { Card } from "@/components/ui/card"
 import { formatFinishedAtMs } from "../format"
 import { formatScanMatchSummary } from "../scanMatchOptions"
 
@@ -20,21 +22,27 @@ type ScanListProps = {
 }
 
 export function ScanList({ scans, onSelect, disabled = false }: ScanListProps) {
+  const list = useListKeyboard(scans.length, () => disabled)
   if (scans.length === 0) {
     return (
-      <div className="rounded-xl border border-dashed px-4 py-8">
-        <p className="text-sm font-medium">No saved scans yet.</p>
-        <p className="mt-1 text-sm text-muted-foreground">A finished scan shows up here, ready to reopen.</p>
-      </div>
+      <Card size="sm" className="border border-dashed shadow-none">
+        <p className="px-4 text-sm font-medium">No saved scans yet.</p>
+        <p className="px-4 text-sm text-muted-foreground">A finished scan shows up here, ready to reopen.</p>
+      </Card>
     )
   }
   return (
-    <ul className="m-0 flex list-none flex-col gap-2 p-0">
-      {scans.map((scan) => (
+    <ul aria-label="Saved scans" className="m-0 flex list-none flex-col gap-2 p-0" onKeyDown={list.onKeyDown}>
+      {scans.map((scan, index) => (
         <li key={scan.id}>
+          <Card size="sm" className="p-0 shadow-none transition-colors hover:bg-muted/70">
           <button
             type="button"
-            className="flex w-full min-w-0 items-center gap-3 rounded-xl border bg-card px-4 py-3 text-left transition-colors hover:bg-muted/70 disabled:cursor-not-allowed disabled:opacity-50"
+            ref={list.setItem(index)}
+            tabIndex={index === list.current ? 0 : -1}
+            aria-setsize={scans.length}
+            aria-posinset={index + 1}
+            className="flex w-full min-w-0 cursor-pointer items-center gap-3 px-4 py-3 text-left outline-none focus-visible:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
             disabled={disabled}
             onClick={() => onSelect(scan.id)}
           >
@@ -47,6 +55,7 @@ export function ScanList({ scans, onSelect, disabled = false }: ScanListProps) {
             </span>
             <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
           </button>
+          </Card>
         </li>
       ))}
     </ul>

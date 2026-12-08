@@ -1,8 +1,22 @@
-import { type ReactElement } from "react"
-import { act, cleanup, render as mountApp, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, render as mountApp, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
+import { MemoryRouter, useLocation } from "react-router"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
-import App from "./App"
+import { AppRoutes } from "./routes"
+
+function LocationProbe() {
+  const location = useLocation()
+  return <div data-testid="location">{`${location.pathname}${location.search}`}</div>
+}
+
+function renderAt(initialEntry = "/") {
+  return mountApp(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <LocationProbe />
+      <AppRoutes />
+    </MemoryRouter>,
+  )
+}
 
 const folders = [
   { id: 1, parentId: null, name: "january", directDuplicateFiles: 1, directFileCount: 2, tag: null },
@@ -30,7 +44,7 @@ test("POST body includes matchNames matchLookalikes and thresholds", async () =>
   vi.stubGlobal("fetch", fetchMock)
 
   const user = userEvent.setup()
-  mountApp(<App />)
+  renderAt()
   await user.click(screen.getByRole("checkbox", { name: /Find lookalikes/ }))
   await user.click(screen.getByRole("button", { name: "Choose folder" }))
   await waitFor(() => {
@@ -77,7 +91,7 @@ test("progress stub with skipLookalikes paints skipped stages", async () => {
   )
 
   const user = userEvent.setup()
-  mountApp(<App />)
+  renderAt()
   await user.click(screen.getByRole("button", { name: "Choose folder" }))
   expect(await screen.findByText(/Embedding photos \(skipped\)/)).toHaveClass("text-red-600")
   expect(screen.getByText(/Matching lookalikes \(skipped\)/)).toHaveClass("text-red-600")
@@ -96,7 +110,7 @@ test("reload shows saved scans and does not open panes", async () => {
   })
   vi.stubGlobal("fetch", fetchMock)
 
-  mountApp(<App />)
+  renderAt()
   expect(await screen.findByRole("button", { name: /Archive/ })).toBeInTheDocument()
   expect(screen.queryByRole("region", { name: "Folders" })).not.toBeInTheDocument()
   expect(fetchMock.mock.calls.some((call) => String(call[0]).endsWith("/api/scans") && call[1]?.method === "POST")).toBe(
@@ -130,7 +144,7 @@ test("saved scans are not selectable while a scan is in progress", async () => {
   )
 
   const user = userEvent.setup()
-  mountApp(<App />)
+  renderAt()
   await user.click(screen.getByRole("button", { name: "Choose folder" }))
   await user.click(screen.getByRole("button", { name: "Scan" }))
   const saved = await screen.findByRole("button", { name: /Saved/ })
@@ -155,9 +169,9 @@ test("clicking a saved scan loads folders like a finished run", async () => {
   )
 
   const user = userEvent.setup()
-  mountApp(<App />)
+  renderAt()
   await user.click(await screen.findByRole("button", { name: /Saved/ }))
-  expect(await screen.findByRole("button", { name: /january/ })).toBeInTheDocument()
+  expect(await screen.findByRole("row", { name: /january/ })).toBeInTheDocument()
 })
 
 test("Scans control returns to landing without auto-reopening", async () => {
@@ -176,9 +190,9 @@ test("Scans control returns to landing without auto-reopening", async () => {
   )
 
   const user = userEvent.setup()
-  mountApp(<App />)
+  renderAt()
   await user.click(await screen.findByRole("button", { name: /Saved/ }))
-  expect(await screen.findByRole("button", { name: /january/ })).toBeInTheDocument()
+  expect(await screen.findByRole("row", { name: /january/ })).toBeInTheDocument()
   await user.click(screen.getByRole("button", { name: "Scans" }))
   expect(screen.queryByRole("region", { name: "Folders" })).not.toBeInTheDocument()
   expect(screen.getByRole("button", { name: /Saved/ })).toBeInTheDocument()
@@ -207,10 +221,10 @@ test("a stale groups response does not replace the groups for the later folder",
   )
 
   const user = userEvent.setup()
-  mountApp(<App />)
+  renderAt()
   await user.click(screen.getByRole("button", { name: "Choose folder" }))
-  await user.click(await screen.findByRole("button", { name: /january/ }))
-  await user.click(screen.getByRole("button", { name: /backup/ }))
+  await user.click(await screen.findByRole("row", { name: /january/ }))
+  await user.click(screen.getByRole("row", { name: /backup/ }))
   expect(await screen.findByText("backup.jpg")).toBeInTheDocument()
 
   await act(async () => {
@@ -238,15 +252,15 @@ test("a failed groups response clears the previous folder's groups", async () =>
   )
 
   const user = userEvent.setup()
-  mountApp(<App />)
+  renderAt()
   await user.click(screen.getByRole("button", { name: "Choose folder" }))
-  await user.click(await screen.findByRole("button", { name: /january/ }))
+  await user.click(await screen.findByRole("row", { name: /january/ }))
   expect(await screen.findByText("old.jpg")).toBeInTheDocument()
-  await user.click(screen.getByRole("button", { name: /backup/ }))
+  await user.click(screen.getByRole("row", { name: /backup/ }))
   await waitFor(() => {
     expect(screen.queryByText("old.jpg")).not.toBeInTheDocument()
   })
-  expect(screen.getByRole("button", { name: /backup/ })).toHaveAttribute("aria-pressed", "true")
+  expect(screen.getByRole("row", { name: /backup/ })).toHaveAttribute("aria-selected", "true")
 })
 
 test("Scan is enabled again when the scan request throws", async () => {
@@ -262,7 +276,7 @@ test("Scan is enabled again when the scan request throws", async () => {
   )
 
   const user = userEvent.setup()
-  mountApp(<App />)
+  renderAt()
   await user.click(screen.getByRole("button", { name: "Choose folder" }))
   await waitFor(() => {
     expect(screen.getByRole("button", { name: "Scan" })).toBeEnabled()
@@ -278,12 +292,68 @@ test("a reload does not choose a stored folder or start a scan", async () => {
   })
   vi.stubGlobal("fetch", fetchMock)
 
-  mountApp(<App />)
+  renderAt()
   expect(await screen.findByText("No folder selected")).toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Scan" })).toBeDisabled()
   expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("/api/scans") && call[1]?.method === "POST")).toBe(
     false,
   )
+})
+
+test("the url keeps the open scan, folder, group, and file", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith("/api/scans") && init?.method !== "POST") {
+        return json({ scans: [{ id: 9, folderName: "Saved", finishedAtMs: 0 }] })
+      }
+      if (url.endsWith("/api/scans/9/folders")) return json(folders)
+      if (url.endsWith("/api/folders/1/groups")) {
+        return json([{ groupId: 3, fileName: "photo.jpg", filesFromFolder: 1, copyCount: 2, thumbMemberId: 1 }])
+      }
+      if (url.endsWith("/api/groups/3")) return json(openGroup)
+      return new Response("missing", { status: 404 })
+    }),
+  )
+
+  const user = userEvent.setup()
+  renderAt()
+  await user.click(await screen.findByRole("button", { name: /Saved/ }))
+  expect(await screen.findByRole("row", { name: /january/ })).toBeInTheDocument()
+  expect(screen.getByTestId("location").textContent).toBe("/scans/9")
+  await user.click(screen.getByRole("row", { name: /january/ }))
+  expect(screen.getByTestId("location").textContent).toBe("/scans/9?folder=1")
+  await user.click(await screen.findByRole("option", { name: /photo\.jpg/ }))
+  expect(screen.getByTestId("location").textContent).toBe("/scans/9?folder=1&group=3")
+  await user.click(screen.getByRole("button", { name: "Open january/one.jpg" }))
+  expect(screen.getByTestId("location").textContent).toBe("/scans/9?folder=1&group=3&file=1")
+  expect(screen.getByRole("dialog")).toBeInTheDocument()
+})
+
+test("a review url restores the folder, group, and open file", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith("/api/scans") && init?.method !== "POST") {
+        return json({ scans: [{ id: 9, folderName: "Saved", finishedAtMs: 0 }] })
+      }
+      if (url.endsWith("/api/scans/9/folders")) return json(folders)
+      if (url.endsWith("/api/folders/1/groups")) {
+        return json([{ groupId: 3, fileName: "photo.jpg", filesFromFolder: 1, copyCount: 2, thumbMemberId: 1 }])
+      }
+      if (url.endsWith("/api/groups/3")) return json(openGroup)
+      return new Response("missing", { status: 404 })
+    }),
+  )
+
+  renderAt("/scans/9?folder=1&group=3&file=1")
+  expect(screen.getByTestId("location").textContent).toBe("/scans/9?folder=1&group=3&file=1")
+  expect(await screen.findByRole("dialog")).toBeInTheDocument()
+  const folderRegion = screen.getByRole("region", { name: "Folders", hidden: true })
+  expect(within(folderRegion).getByRole("row", { name: /january/, hidden: true })).toHaveAttribute("aria-selected", "true")
+  expect(screen.getByRole("option", { name: /photo\.jpg/, hidden: true })).toBeInTheDocument()
 })
 
 const progress = {
@@ -398,20 +468,25 @@ describe("open group", () => {
     fetchMock.mockClear()
     vi.stubGlobal("fetch", fetchMock)
     user = userEvent.setup()
-    view = mountApp(<App />)
+    view = renderAt()
     await user.click(screen.getByRole("button", { name: "Choose folder" }))
-    await user.click(await screen.findByRole("button", { name: /january/ }))
-    await user.click(await screen.findByRole("button", { name: /photo\.jpg/ }))
+    await user.click(await screen.findByRole("row", { name: /january/ }))
+    await user.click(await screen.findByRole("option", { name: /photo\.jpg/ }))
     expect(await screen.findByRole("button", { name: "Delete selected" })).toBeEnabled()
   })
 
-  function render(ui: ReactElement) {
-    view.rerender(ui)
+  function render() {
+    view.rerender(
+      <MemoryRouter initialEntries={["/"]}>
+        <LocationProbe />
+        <AppRoutes />
+      </MemoryRouter>,
+    )
   }
 
   test("confirming delete posts only the checked member ids", async () => {
     fetchMock.mockResponseOnce(JSON.stringify({ trashed: [2], errors: [] }))
-    render(<App />)
+    render()
     // fixture group is already loaded, member 2 is checked, member 1 is not
     await user.click(screen.getByRole("button", { name: "Delete selected" }))
     await user.click(screen.getByRole("button", { name: "Move to Trash" }))

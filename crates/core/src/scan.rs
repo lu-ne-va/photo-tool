@@ -494,6 +494,16 @@ fn extension(path: &Path) -> Option<String> {
         .map(|ext| ext.to_ascii_lowercase())
 }
 
+fn is_video(path: &Path) -> bool {
+    let Some(ext) = extension(path) else {
+        return false;
+    };
+    matches!(
+        ext.as_str(),
+        "mov" | "mp4" | "m4v" | "avi" | "mkv" | "webm" | "mpg" | "mpeg" | "3gp" | "mts" | "m2ts"
+    )
+}
+
 fn is_photo(path: &Path) -> bool {
     let Some(ext) = extension(path) else {
         return false;
@@ -541,7 +551,7 @@ fn is_photo(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_photo;
+    use super::{is_photo, is_video};
     use std::path::Path;
 
     #[test]
@@ -553,6 +563,9 @@ mod tests {
         assert!(is_photo(Path::new("photo.orf")));
         assert!(is_photo(Path::new("photo.rw2")));
         assert!(!is_photo(Path::new("notes.txt")));
+        assert!(is_video(Path::new("clip.MOV")));
+        assert!(is_video(Path::new("clip.m4v")));
+        assert!(!is_video(Path::new("photo.jpg")));
     }
 }
 
@@ -628,7 +641,7 @@ fn write_thumbnails(
     }
     let targets: Vec<(i64, &Path)> = members
         .iter()
-        .filter(|(_, path)| is_photo(path) && !browser_shows_image(path))
+        .filter(|(_, path)| (is_photo(path) || is_video(path)) && !browser_shows_image(path))
         .map(|(file_id, path)| (*file_id, path.as_path()))
         .collect();
     let total = targets.len() as u64;
@@ -677,20 +690,17 @@ pub fn ensure_thumbnail(
     member_id: i64,
     source: &Path,
 ) -> Result<PathBuf, ScanError> {
-    if browser_shows_image(source) {
-        if source.is_file() {
-            return Ok(source.to_path_buf());
-        }
+    let dest = thumbnail_dir(database, scan_id).join(format!("{member_id}.jpg"));
+    if dest.is_file() {
+        return Ok(dest);
+    }
+    if !source.is_file() {
         return Err(ScanError::Io {
             path: source.to_path_buf(),
             message: "photo is missing".to_string(),
         });
     }
-    let dest = thumbnail_dir(database, scan_id).join(format!("{member_id}.jpg"));
-    if dest.is_file() {
-        return Ok(dest);
-    }
-    if !is_photo(source) {
+    if !is_photo(source) && !is_video(source) {
         return Err(ScanError::Io {
             path: source.to_path_buf(),
             message: "not a photo".to_string(),
@@ -704,8 +714,15 @@ pub fn ensure_thumbnail(
             })?;
         }
     }
+    if is_video(source) {
+        write_video_poster(source, &dest)?;
+        return Ok(dest);
+    }
     if write_thumbnail_with_sips(source, &dest).is_ok() {
         return Ok(dest);
+    }
+    if browser_shows_image(source) {
+        return Err(decode_error(source, "thumbnail failed".to_string()));
     }
     let image = generated_preview(decoded_image(source)?);
     image.save(&dest).map_err(|err| ScanError::Io {
@@ -713,6 +730,58 @@ pub fn ensure_thumbnail(
         message: err.to_string(),
     })?;
     Ok(dest)
+}
+
+fn write_video_poster(source: &Path, dest: &Path) -> Result<(), ScanError> {
+    let temp = temp_jpeg_path().with_extension("dir");
+    std::fs::create_dir_all(&temp).map_err(|err| ScanError::Io {
+        path: temp.clone(),
+        message: err.to_string(),
+    })?;
+    let generated = Command::new("qlmanage")
+        .args(["-t", "-s"])
+        .arg(GENERATED_WIDTH.to_string())
+        .arg("-o")
+        .arg(&temp)
+        .arg(source)
+        .output();
+    let png = match generated {
+        Ok(output) if output.status.success() => first_png(&temp),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let _ = std::fs::remove_dir_all(&temp);
+            return Err(decode_error(
+                source,
+                if stderr.trim().is_empty() {
+                    "video preview failed".to_string()
+                } else {
+                    stderr.trim().to_string()
+                },
+            ));
+        }
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&temp);
+            return Err(decode_error(source, err.to_string()));
+        }
+    };
+    let Some(png) = png else {
+        let _ = std::fs::remove_dir_all(&temp);
+        return Err(decode_error(source, "video preview failed".to_string()));
+    };
+    let written = write_thumbnail_with_sips(&png, dest);
+    let _ = std::fs::remove_dir_all(&temp);
+    written
+}
+
+fn first_png(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if extension(&path).as_deref() == Some("png") {
+            return Some(path);
+        }
+    }
+    None
 }
 
 fn write_thumbnail_with_sips(source: &Path, dest: &Path) -> Result<(), ScanError> {
