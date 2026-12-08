@@ -370,8 +370,6 @@ export default function App() {
             {detail && previewMemberId !== null ? (
               <GroupDetail
                 detail={detail}
-                previewMemberId={previewMemberId}
-                onPreview={setPreviewMemberId}
                 onToggle={(memberId, checkedMember) => { void toggleMember(memberId, checkedMember) }}
                 onDelete={() => setDialogOpen(true)}
               />
