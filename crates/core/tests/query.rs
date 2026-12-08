@@ -119,6 +119,14 @@ fn count(nodes: &[FolderNode], name: &str) -> u32 {
         .direct_duplicate_files
 }
 
+fn files(nodes: &[FolderNode], name: &str) -> u32 {
+    nodes
+        .iter()
+        .find(|node| node.name == name)
+        .unwrap()
+        .direct_file_count
+}
+
 fn tag(nodes: &[FolderNode], name: &str) -> Option<FolderTag> {
     nodes.iter().find(|node| node.name == name).unwrap().tag
 }
@@ -129,6 +137,11 @@ fn counters_are_groups_in_the_folder_and_clear_covers_the_subtree() {
     let nodes = folder_tree(&lib.store, lib.scan_id).unwrap();
     assert_eq!(count(&nodes, "january"), 1);
     assert_eq!(count(&nodes, "2019"), 0);
+    assert_eq!(files(&nodes, "january"), 2);
+    assert_eq!(files(&nodes, "february"), 1);
+    assert_eq!(files(&nodes, "2019"), 0);
+    assert_eq!(files(&nodes, "backup"), 1);
+    assert_eq!(files(&nodes, "library"), 0);
     assert_eq!(tag(&nodes, "february"), Some(FolderTag::Clear));
     assert_eq!(tag(&nodes, "2019"), None);
 }

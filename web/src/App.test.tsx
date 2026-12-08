@@ -5,8 +5,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import App from "./App"
 
 const folders = [
-  { id: 1, parentId: null, name: "january", directDuplicateFiles: 1, tag: null },
-  { id: 2, parentId: null, name: "backup", directDuplicateFiles: 1, tag: null },
+  { id: 1, parentId: null, name: "january", directDuplicateFiles: 1, directFileCount: 2, tag: null },
+  { id: 2, parentId: null, name: "backup", directDuplicateFiles: 1, directFileCount: 1, tag: null },
 ]
 
 afterEach(() => {
@@ -364,7 +364,7 @@ const fetchMock = Object.assign(
     if (url.endsWith("/api/scans") && init?.method === "POST") return json({ runId: 7 })
     if (url.endsWith("/api/runs/7")) return json(finishedProgress)
     if (url.endsWith("/api/scans/7/folders")) {
-      return json([{ id: 1, parentId: null, name: "january", directDuplicateFiles: 1, tag: null }])
+      return json([{ id: 1, parentId: null, name: "january", directDuplicateFiles: 1, directFileCount: 2, tag: null }])
     }
     if (url.endsWith("/api/folders/1/groups")) {
       return json([{ groupId: 3, fileName: "photo.jpg", filesFromFolder: 1, copyCount: 2, thumbMemberId: 1 }])

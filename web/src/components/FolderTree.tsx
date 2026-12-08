@@ -3,6 +3,7 @@ export type Folder = {
   parentId: number | null
   name: string
   directDuplicateFiles: number
+  directFileCount: number
   tag: string | null
 }
 
@@ -56,13 +57,28 @@ function FolderBranch({
       <button
         type="button"
         aria-pressed={selectedId === folder.id}
-        className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left aria-pressed:bg-muted"
-        style={{ paddingLeft: `${depth * 16 + 8}px` }}
+        className="flex w-full min-w-0 items-center gap-2 rounded-md py-1 pr-2 text-left text-[13px] leading-5 hover:bg-muted/80 aria-pressed:bg-accent"
+        style={{ paddingLeft: `${depth * 12 + 8}px` }}
         onClick={() => onSelect(folder.id)}
       >
-        <span>{folder.name}</span>
-        <span className="text-muted-foreground">{folder.directDuplicateFiles}</span>
-        {label && <span>{label}</span>}
+        <span className="min-w-0 flex-1 truncate">{folder.name}</span>
+        <span
+          className="shrink-0 text-xs tabular-nums text-muted-foreground"
+          title="Duplicates / files in this folder"
+        >
+          {folder.directDuplicateFiles}/{folder.directFileCount}
+        </span>
+        {label && (
+          <span
+            className={
+              folder.tag === "resolved"
+                ? "shrink-0 text-xs font-medium text-emerald-700"
+                : "shrink-0 text-xs text-muted-foreground"
+            }
+          >
+            {label}
+          </span>
+        )}
       </button>
       {children.length > 0 && (
         <ul className="m-0 list-none p-0">

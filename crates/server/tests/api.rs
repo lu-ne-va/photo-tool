@@ -257,6 +257,8 @@ fn server_binds_loopback_and_trashes_only_checked_members() {
     assert_eq!(empty["tag"], json!("clear"));
     assert!(copies["tag"].is_null());
     assert_eq!(copies["directDuplicateFiles"], json!(1));
+    assert_eq!(copies["directFileCount"], json!(2));
+    assert_eq!(empty["directFileCount"], json!(0));
     assert!(copies.get("parentId").is_some());
 
     let empty_id = empty["id"].as_i64().unwrap();

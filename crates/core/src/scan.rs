@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::DynamicImage;
@@ -616,23 +618,56 @@ fn write_thumbnails(
     members: &[(i64, PathBuf)],
     on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<(), ScanError> {
-    let dir = thumbnail_dir(store.database_path(), scan_id);
+    let database = store.database_path();
+    let dir = thumbnail_dir(database, scan_id);
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|err| ScanError::Io {
             path: dir.clone(),
             message: err.to_string(),
         })?;
     }
-    let targets: Vec<_> = members
+    let targets: Vec<(i64, &Path)> = members
         .iter()
         .filter(|(_, path)| is_photo(path) && !browser_shows_image(path))
+        .map(|(file_id, path)| (*file_id, path.as_path()))
         .collect();
     let total = targets.len() as u64;
     on_progress(0, total);
-    for (done, (file_id, path)) in targets.iter().enumerate() {
-        let _ = ensure_thumbnail(store.database_path(), scan_id, *file_id, path);
-        on_progress(done as u64 + 1, total);
+    if targets.is_empty() {
+        return Ok(());
     }
+
+    let next = AtomicUsize::new(0);
+    let workers = thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(targets.len());
+    thread::scope(|scope| {
+        let (sender, receiver) = mpsc::channel();
+        for _ in 0..workers {
+            let sender = sender.clone();
+            let next = &next;
+            let targets = &targets;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= targets.len() {
+                        break;
+                    }
+                    let (file_id, path) = targets[index];
+                    let _ = ensure_thumbnail(database, scan_id, file_id, path);
+                    if sender.send(()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        let mut done = 0u64;
+        for _ in receiver {
+            done += 1;
+            on_progress(done, total);
+        }
+    });
     Ok(())
 }
 
@@ -661,7 +696,6 @@ pub fn ensure_thumbnail(
             message: "not a photo".to_string(),
         });
     }
-    let image = generated_preview(decoded_image(source)?);
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|err| ScanError::Io {
@@ -670,11 +704,41 @@ pub fn ensure_thumbnail(
             })?;
         }
     }
+    if write_thumbnail_with_sips(source, &dest).is_ok() {
+        return Ok(dest);
+    }
+    let image = generated_preview(decoded_image(source)?);
     image.save(&dest).map_err(|err| ScanError::Io {
         path: dest.clone(),
         message: err.to_string(),
     })?;
     Ok(dest)
+}
+
+fn write_thumbnail_with_sips(source: &Path, dest: &Path) -> Result<(), ScanError> {
+    let max = GENERATED_WIDTH.to_string();
+    let converted = Command::new("sips")
+        .args(["-Z", &max, "-s", "format", "jpeg"])
+        .arg(source)
+        .arg("--out")
+        .arg(dest)
+        .output();
+    match converted {
+        Ok(output) if output.status.success() && dest.is_file() => Ok(()),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            Err(decode_error(
+                source,
+                if detail.is_empty() {
+                    "sips thumbnail failed".to_string()
+                } else {
+                    detail.to_string()
+                },
+            ))
+        }
+        Err(err) => Err(decode_error(source, err.to_string())),
+    }
 }
 
 fn generated_preview(image: DynamicImage) -> DynamicImage {

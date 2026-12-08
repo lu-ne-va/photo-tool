@@ -21,6 +21,7 @@ pub struct FolderNode {
     pub parent_id: Option<i64>,
     pub name: String,
     pub direct_duplicate_files: u32,
+    pub direct_file_count: u32,
     pub tag: Option<FolderTag>,
 }
 
@@ -74,8 +75,8 @@ struct StoredMember {
 
 pub fn folder_tree(store: &Store, scan_id: i64) -> Result<Vec<FolderNode>, StoreError> {
     let root = scan_root(store, scan_id)?;
-    let dirs = collect_dirs(&root)?;
-    sync_folders(store, scan_id, &root, &dirs)?;
+    let walked = collect_dirs(&root)?;
+    sync_folders(store, scan_id, &root, &walked.dirs)?;
     let folders = load_folders(store, scan_id)?;
     let counts = direct_counts(store, scan_id, &root)?;
     let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -94,6 +95,11 @@ pub fn folder_tree(store: &Store, scan_id: i64) -> Result<Vec<FolderNode>, Store
     let mut nodes = Vec::with_capacity(folders.len());
     for folder in folders {
         let direct = counts.get(&folder.rel_path).copied().unwrap_or(0);
+        let files = walked
+            .file_counts
+            .get(&folder.rel_path)
+            .copied()
+            .unwrap_or(0);
         let tag = if folder.resolved {
             Some(FolderTag::Resolved)
         } else if !has_duplicate.get(&folder.id).copied().unwrap_or(false) {
@@ -106,6 +112,7 @@ pub fn folder_tree(store: &Store, scan_id: i64) -> Result<Vec<FolderNode>, Store
             parent_id: folder.parent_id,
             name: folder.name,
             direct_duplicate_files: direct,
+            direct_file_count: files,
             tag,
         });
     }
@@ -465,8 +472,14 @@ fn resolved_folders(store: &Store, scan_id: i64) -> Result<HashMap<String, bool>
     Ok(rows.into_iter().collect())
 }
 
-fn collect_dirs(root: &Path) -> Result<Vec<PathBuf>, StoreError> {
+struct WalkedDirs {
+    dirs: Vec<PathBuf>,
+    file_counts: HashMap<String, u32>,
+}
+
+fn collect_dirs(root: &Path) -> Result<WalkedDirs, StoreError> {
     let mut dirs = Vec::new();
+    let mut file_counts: HashMap<String, usize> = HashMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         dirs.push(dir.clone());
@@ -484,14 +497,25 @@ fn collect_dirs(root: &Path) -> Result<Vec<PathBuf>, StoreError> {
                 path: path.clone(),
                 message: err.to_string(),
             })?;
-            if file_type.is_symlink() || !file_type.is_dir() {
+            if file_type.is_symlink() {
                 continue;
             }
-            stack.push(path);
+            if file_type.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if file_type.is_file() {
+                let rel = relative_to_root(root, &dir);
+                *file_counts.entry(rel).or_insert(0) += 1;
+            }
         }
     }
     dirs.sort();
-    Ok(dirs)
+    let file_counts = file_counts
+        .into_iter()
+        .map(|(path, count)| Ok((path, u32_from_usize(count)?)))
+        .collect::<Result<HashMap<_, _>, _>>()?;
+    Ok(WalkedDirs { dirs, file_counts })
 }
 
 fn preview_member(members: &[StoredMember], largest_path: &str) -> i64 {

@@ -8,7 +8,7 @@ type ScanMatchOptionsProps = {
 }
 
 const numberFieldClass =
-  "w-16 rounded-md border bg-background px-2 py-1 text-sm disabled:cursor-not-allowed disabled:opacity-50"
+  "h-8 w-16 rounded-lg border bg-background px-2 text-sm tabular-nums disabled:cursor-not-allowed disabled:opacity-50"
 
 export function ScanMatchOptions({ value, onChange, disabled = false }: ScanMatchOptionsProps) {
   const thresholdsDisabled = disabled || !value.matchLookalikes
@@ -29,9 +29,15 @@ export function ScanMatchOptions({ value, onChange, disabled = false }: ScanMatc
   return (
     <fieldset
       disabled={disabled}
-      className="flex flex-col gap-3 border-0 p-0"
+      className="flex flex-col gap-3 rounded-xl border bg-card p-4 disabled:opacity-70"
       aria-label="Scan match options"
     >
+      <div>
+        <p className="text-sm font-medium">What to compare</p>
+        <p className="mt-1 text-xs leading-5 text-muted-foreground">
+          Exact copies are always included. Names and lookalikes are optional.
+        </p>
+      </div>
       <label className="flex items-center gap-2 text-sm">
         <Checkbox
           checked={value.matchNames}
@@ -50,7 +56,7 @@ export function ScanMatchOptions({ value, onChange, disabled = false }: ScanMatc
       </label>
       <div className="flex flex-col gap-2 pl-6">
         <label className="flex items-center gap-2 text-sm">
-          <span className="min-w-40">Structure join</span>
+          <span className="min-w-0 flex-1">Structure join</span>
           <input
             type="number"
             className={numberFieldClass}
@@ -63,7 +69,7 @@ export function ScanMatchOptions({ value, onChange, disabled = false }: ScanMatc
           />
         </label>
         <label className="flex items-center gap-2 text-sm">
-          <span className="min-w-40">Color soft bar</span>
+          <span className="min-w-0 flex-1">Color soft bar</span>
           <input
             type="number"
             className={numberFieldClass}
@@ -76,7 +82,7 @@ export function ScanMatchOptions({ value, onChange, disabled = false }: ScanMatc
           />
         </label>
         <label className="flex items-center gap-2 text-sm">
-          <span className="min-w-40">Structure color-waive</span>
+          <span className="min-w-0 flex-1">Structure color-waive</span>
           <input
             type="number"
             className={numberFieldClass}

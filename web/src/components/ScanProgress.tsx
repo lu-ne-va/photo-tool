@@ -53,7 +53,7 @@ export function ScanProgress({
   const counter = stageTotal > 0 ? `${stageDone} of ${stageTotal}` : `${stageDone} files`
   const status = stopping ? "Stopping scan…" : finished ? "Scan finished" : "Scan in progress"
   return (
-    <section aria-label="Scan progress" className="flex flex-col gap-2">
+    <section aria-label="Scan progress" className="flex flex-col gap-3 rounded-xl border bg-card p-4">
       {(active || finished) && (
         <p className="flex items-center gap-2 text-sm font-medium" role="status">
           {active && <Loader2Icon className="size-4 animate-spin" aria-hidden="true" />}

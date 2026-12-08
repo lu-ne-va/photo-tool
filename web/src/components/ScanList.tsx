@@ -1,3 +1,4 @@
+import { ChevronRight } from "lucide-react"
 import { formatFinishedAtMs } from "../format"
 import { formatScanMatchSummary } from "../scanMatchOptions"
 
@@ -20,7 +21,12 @@ type ScanListProps = {
 
 export function ScanList({ scans, onSelect, disabled = false }: ScanListProps) {
   if (scans.length === 0) {
-    return <p className="text-sm text-muted-foreground">No saved scans yet.</p>
+    return (
+      <div className="rounded-xl border border-dashed px-4 py-8">
+        <p className="text-sm font-medium">No saved scans yet.</p>
+        <p className="mt-1 text-sm text-muted-foreground">A finished scan shows up here, ready to reopen.</p>
+      </div>
+    )
   }
   return (
     <ul className="m-0 flex list-none flex-col gap-2 p-0">
@@ -28,15 +34,18 @@ export function ScanList({ scans, onSelect, disabled = false }: ScanListProps) {
         <li key={scan.id}>
           <button
             type="button"
-            className="flex w-full flex-col rounded-md border px-3 py-2 text-left hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+            className="flex w-full min-w-0 items-center gap-3 rounded-xl border bg-card px-4 py-3 text-left transition-colors hover:bg-muted/70 disabled:cursor-not-allowed disabled:opacity-50"
             disabled={disabled}
             onClick={() => onSelect(scan.id)}
           >
-            <span className="font-medium">{scan.folderName}</span>
-            <span className="text-sm text-muted-foreground">
+            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="truncate font-medium">{scan.folderName}</span>
+              <span className="truncate text-sm text-muted-foreground">{formatScanMatchSummary(scan)}</span>
+            </span>
+            <span className="min-w-0 shrink truncate text-sm text-muted-foreground">
               {formatFinishedAtMs(scan.finishedAtMs)}
             </span>
-            <span className="text-sm text-muted-foreground">{formatScanMatchSummary(scan)}</span>
+            <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
           </button>
         </li>
       ))}

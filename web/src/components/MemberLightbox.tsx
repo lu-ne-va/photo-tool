@@ -103,7 +103,7 @@ export function MemberLightbox({ members, openMemberId, onOpenMemberId, onToggle
           />
           <div className="flex min-w-0 flex-col">
             <span className="flex items-center gap-2">
-              <DialogTitle className={member.resolved ? "resolved" : "text-white"}>{member.relativePath}</DialogTitle>
+              <DialogTitle className={member.resolved ? "resolved wrap-anywhere" : "wrap-anywhere text-white"}>{member.relativePath}</DialogTitle>
               {member.resolved && <span>Resolved</span>}
             </span>
             <span>{memberFacts(member)}</span>

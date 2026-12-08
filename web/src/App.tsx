@@ -1,4 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react"
+import { ChevronLeft, Images } from "lucide-react"
+import { useDefaultLayout } from "react-resizable-panels"
+import { Button } from "@/components/ui/button"
+import { ScrollArea } from "@/components/ui/scroll-area"
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
+import { Column } from "./components/Column"
 import { DeleteDialog } from "./components/DeleteDialog"
 import { FolderTree, type Folder } from "./components/FolderTree"
 import { GroupDetail, type GroupDetailData } from "./components/GroupDetail"
@@ -7,6 +13,13 @@ import { ScanList, type ScanListItem } from "./components/ScanList"
 import { ScanMatchOptions } from "./components/ScanMatchOptions"
 import { defaultScanMatchOptions, type ScanMatchOptionsValue } from "./scanMatchOptions"
 import { ScanProgress } from "./components/ScanProgress"
+
+const homePanelIds = ["setup", "history"]
+const reviewPanelIds = ["folders", "groups", "detail"]
+const layoutStorage =
+  typeof localStorage === "undefined"
+    ? { getItem: () => null, setItem: () => {} }
+    : localStorage
 
 type WireGroup = {
   groupId: number
@@ -41,6 +54,21 @@ type TrashResult = { trashed: number[]; errors: TrashError[] }
 
 export default function App() {
   const [root, setRoot] = useState("")
+  const [libraryLabel, setLibraryLabel] = useState("")
+  const narrow = useNarrow()
+  const orientation = narrow ? "vertical" : "horizontal"
+  const homeLayout = useDefaultLayout({
+    id: narrow ? "photo-home-vertical" : "photo-home",
+    panelIds: homePanelIds,
+    storage: layoutStorage,
+    onlySaveAfterUserInteractions: true,
+  })
+  const reviewLayout = useDefaultLayout({
+    id: narrow ? "photo-review-vertical" : "photo-review",
+    panelIds: reviewPanelIds,
+    storage: layoutStorage,
+    onlySaveAfterUserInteractions: true,
+  })
   const [matchOptions, setMatchOptions] = useState<ScanMatchOptionsValue>(defaultScanMatchOptions)
   const [picking, setPicking] = useState(false)
   const [stopping, setStopping] = useState(false)
@@ -178,6 +206,7 @@ export default function App() {
   async function beginScan(rootPath: string) {
     folderSelection.current += 1
     groupSelection.current += 1
+    setLibraryLabel(libraryName(rootPath))
     setScanning(true)
     setShowPanes(false)
     setActiveScanId(null)
@@ -269,6 +298,7 @@ export default function App() {
     setSelectedFolderId(null)
     setSelectedGroupId(null)
     setPreviewMemberId(null)
+    setLibraryLabel(scans.find((scan) => scan.id === scanId)?.folderName ?? "Review")
     setActiveScanId(scanId)
     const ok = await loadFoldersForScan(scanId)
     if (!alive.current) return
@@ -426,115 +456,185 @@ export default function App() {
   const byteCount = checked.reduce((sum, member) => sum + member.size, 0)
 
   return (
-    <main className="flex min-h-screen flex-col gap-4 p-4 min-[1200px]:h-screen min-[1200px]:overflow-hidden">
-      {!showPanes && (
-        <ScanMatchOptions
-          value={matchOptions}
-          onChange={setMatchOptions}
-          disabled={scanning || picking}
-        />
-      )}
-      <div className="flex flex-wrap items-center gap-3">
+    <main className="flex h-dvh max-w-full min-w-0 flex-col overflow-hidden bg-background">
+      <header className="flex min-w-0 shrink-0 flex-wrap items-center gap-2 border-b px-3 py-2 sm:px-4">
         {showPanes ? (
-          <button
-            type="button"
-            className="rounded-md border px-3 py-1 text-sm"
-            onClick={() => returnToScans()}
-          >
+          <Button type="button" variant="ghost" size="sm" onClick={() => returnToScans()}>
+            <ChevronLeft />
             Scans
-          </button>
+          </Button>
         ) : (
-          <>
-            <button
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="flex size-7 items-center justify-center rounded-md bg-foreground text-background">
+              <Images className="size-3.5" />
+            </span>
+            <span className="text-sm font-semibold tracking-tight">Photos</span>
+          </div>
+        )}
+        <p className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
+          {showPanes ? libraryLabel || "Review" : root || "No folder selected"}
+        </p>
+        {!showPanes && (
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
               type="button"
-              className="rounded-md border px-3 py-1 text-sm"
+              variant="outline"
               disabled={scanning || picking}
               onClick={() => {
                 void chooseFolder()
               }}
             >
               {picking ? "Choosing…" : "Choose folder"}
-            </button>
-            <p className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
-              {root || "No folder selected"}
-            </p>
-            <button
+            </Button>
+            <Button
               type="button"
-              className="rounded-md border px-3 py-1 text-sm"
               disabled={scanning || picking || root.trim() === ""}
               onClick={() => {
                 void beginScan(root)
               }}
             >
               Scan
-            </button>
-          </>
+            </Button>
+          </div>
         )}
-      </div>
-      {error && <p role="alert">{error}</p>}
-      {(scanning || progress) && (
-        <ScanProgress
-          active={scanning}
-          finished={progress?.finished ?? false}
-          stage={progress?.stage ?? "listing"}
-          stageDone={progress?.stageDone ?? 0}
-          stageTotal={progress?.stageTotal ?? 0}
-          skipped={progress?.skipped ?? 0}
-          skipNaming={progress?.skipNaming}
-          skipLookalikes={progress?.skipLookalikes}
-          stopping={stopping}
-          onStop={() => {
-            void stopScan()
-          }}
-        />
+      </header>
+      {error && (
+        <p role="alert" className="shrink-0 border-b bg-destructive/10 px-4 py-2 text-sm text-destructive">
+          {error}
+        </p>
       )}
-      {!showPanes && (
-        <section aria-label="Saved scans" className="flex flex-col gap-2">
-          <h2 className="text-sm font-medium">Saved scans</h2>
-          <ScanList
-            scans={scans}
-            disabled={scanning}
-            onSelect={(id) => {
-              void openSavedScan(id)
-            }}
-          />
-        </section>
-      )}
-      {showPanes && (
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-[16rem_20rem_minmax(0,1fr)] min-[1200px]:overflow-hidden">
-          <section aria-label="Folders" className="flex min-h-0 flex-col min-[1200px]:overflow-hidden">
-            <h2 className="mb-2 shrink-0 text-sm font-medium">Folders</h2>
-            <div className="min-[1200px]:min-h-0 min-[1200px]:flex-1 min-[1200px]:overflow-y-auto">
-              <FolderTree folders={folders} selectedId={selectedFolderId} onSelect={(id) => { void selectFolder(id) }} />
-            </div>
-          </section>
-          <section aria-label="Groups" className="flex min-h-0 flex-col min-[1200px]:overflow-hidden">
-            <h2 className="mb-2 shrink-0 text-sm font-medium">Groups</h2>
-            <div className="min-[1200px]:min-h-0 min-[1200px]:flex-1 min-[1200px]:overflow-y-auto">
+      {showPanes ? (
+        <ResizablePanelGroup
+          id={narrow ? "photo-review-vertical" : "photo-review"}
+          key={orientation}
+          orientation={orientation}
+          className="min-h-0 min-w-0 flex-1"
+          defaultLayout={reviewLayout.defaultLayout}
+          onLayoutChanged={reviewLayout.onLayoutChanged}
+        >
+          <ResizablePanel id="folders" defaultSize="24%" minSize="16%" className="min-h-0 min-w-0" style={{ overflow: "hidden" }}>
+            <Column label="Folders" title="Folders" meta="Duplicates / files" scroll>
+              <div className="min-w-0 p-1.5">
+                <FolderTree
+                  folders={folders}
+                  selectedId={selectedFolderId}
+                  onSelect={(id) => {
+                    void selectFolder(id)
+                  }}
+                />
+              </div>
+            </Column>
+          </ResizablePanel>
+          <ResizableHandle withHandle />
+          <ResizablePanel id="groups" defaultSize="30%" minSize="18%" className="min-h-0 min-w-0" style={{ overflow: "hidden" }}>
+            <Column
+              label="Groups"
+              title="Groups"
+              meta={selectedFolderId === null ? "Pick a folder" : `${groups.length} groups`}
+            >
               <GroupList
                 groups={groups}
                 selectedId={selectedGroupId}
-                onSelect={(id) => { void selectGroup(id) }}
-                onResolve={() => { void markResolved() }}
+                resolveDisabled={selectedFolderId === null}
+                onSelect={(id) => {
+                  void selectGroup(id)
+                }}
+                onResolve={() => {
+                  void markResolved()
+                }}
               />
-            </div>
-          </section>
-          <section aria-label="Group" className="min-h-0 min-[1200px]:overflow-y-auto">
-            {detail && previewMemberId !== null ? (
-              <GroupDetail
-                detail={detail}
-                onToggle={(memberId, checkedMember) => { void toggleMember(memberId, checkedMember) }}
-                onDelete={() => setDialogOpen(true)}
-                onRename={(memberId, name) => renameMember(memberId, name)}
-              />
-            ) : (
-              <p className="text-sm text-muted-foreground">Select a folder, then a group.</p>
-            )}
-            {trashErrors.map((message) => (
-              <p key={message} role="alert">{message}</p>
-            ))}
-          </section>
-        </div>
+            </Column>
+          </ResizablePanel>
+          <ResizableHandle withHandle />
+          <ResizablePanel id="detail" defaultSize="46%" minSize="24%" className="min-h-0 min-w-0" style={{ overflow: "hidden" }}>
+            <section aria-label="Group" className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background">
+              <header className="flex shrink-0 items-baseline justify-between gap-3 border-b px-3 py-2.5 sm:px-4">
+                <h2 className="shrink-0 text-sm font-medium tracking-tight">Copies</h2>
+                <p className="min-w-0 truncate text-xs text-muted-foreground">
+                  {detail ? `${detail.members.length} files` : "Pick a group"}
+                </p>
+              </header>
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                {detail && previewMemberId !== null ? (
+                  <GroupDetail
+                    detail={detail}
+                    onToggle={(memberId, checkedMember) => {
+                      void toggleMember(memberId, checkedMember)
+                    }}
+                    onDelete={() => setDialogOpen(true)}
+                    onRename={(memberId, name) => renameMember(memberId, name)}
+                  />
+                ) : (
+                  <div className="flex flex-1 items-center justify-center p-6 text-center">
+                    <p className="max-w-xs text-sm text-muted-foreground">Select a folder, then a group.</p>
+                  </div>
+                )}
+                {trashErrors.map((message) => (
+                  <p key={message} role="alert" className="shrink-0 px-4 py-2 text-sm text-destructive">
+                    {message}
+                  </p>
+                ))}
+              </div>
+            </section>
+          </ResizablePanel>
+        </ResizablePanelGroup>
+      ) : (
+        <ResizablePanelGroup
+          id={narrow ? "photo-home-vertical" : "photo-home"}
+          key={orientation}
+          orientation={orientation}
+          className="min-h-0 min-w-0 flex-1"
+          defaultLayout={homeLayout.defaultLayout}
+          onLayoutChanged={homeLayout.onLayoutChanged}
+        >
+          <ResizablePanel id="setup" defaultSize="36%" minSize="24%" className="min-h-0 min-w-0" style={{ overflow: "hidden" }}>
+            <section className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background">
+              <header className="shrink-0 border-b px-3 py-2.5 sm:px-4">
+                <h2 className="text-sm font-medium tracking-tight">New scan</h2>
+                <p className="text-xs text-muted-foreground">Choose a folder and what to compare.</p>
+              </header>
+              <ScrollArea className="min-h-0 min-w-0 flex-1">
+                <div className="flex min-w-0 max-w-full flex-col gap-4 p-3 sm:p-4">
+                  <ScanMatchOptions
+                    value={matchOptions}
+                    onChange={setMatchOptions}
+                    disabled={scanning || picking}
+                  />
+                  {(scanning || progress) && (
+                    <ScanProgress
+                      active={scanning}
+                      finished={progress?.finished ?? false}
+                      stage={progress?.stage ?? "listing"}
+                      stageDone={progress?.stageDone ?? 0}
+                      stageTotal={progress?.stageTotal ?? 0}
+                      skipped={progress?.skipped ?? 0}
+                      skipNaming={progress?.skipNaming}
+                      skipLookalikes={progress?.skipLookalikes}
+                      stopping={stopping}
+                      onStop={() => {
+                        void stopScan()
+                      }}
+                    />
+                  )}
+                </div>
+              </ScrollArea>
+            </section>
+          </ResizablePanel>
+          <ResizableHandle withHandle />
+          <ResizablePanel id="history" defaultSize="64%" minSize="30%" className="min-h-0 min-w-0" style={{ overflow: "hidden" }}>
+            <Column label="Saved scans" title="Saved scans" meta={scans.length === 0 ? "None yet" : `${scans.length} saved`} scroll>
+              <div className="min-w-0 p-3">
+                <ScanList
+                  scans={scans}
+                  disabled={scanning}
+                  onSelect={(id) => {
+                    void openSavedScan(id)
+                  }}
+                />
+              </div>
+            </Column>
+          </ResizablePanel>
+        </ResizablePanelGroup>
       )}
       <DeleteDialog
         open={dialogOpen}
@@ -545,6 +645,28 @@ export default function App() {
       />
     </main>
   )
+}
+
+function useNarrow() {
+  const query = "(max-width: 900px)"
+  const [narrow, setNarrow] = useState(() =>
+    typeof window.matchMedia === "function" ? window.matchMedia(query).matches : false,
+  )
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return
+    const media = window.matchMedia(query)
+    const apply = () => setNarrow(media.matches)
+    apply()
+    media.addEventListener("change", apply)
+    return () => media.removeEventListener("change", apply)
+  }, [])
+  return narrow
+}
+
+function libraryName(path: string) {
+  const trimmed = path.replace(/[\\/]+$/, "")
+  const index = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"))
+  return index === -1 ? trimmed : trimmed.slice(index + 1)
 }
 
 function toGroupRow(group: WireGroup): ListedGroup {

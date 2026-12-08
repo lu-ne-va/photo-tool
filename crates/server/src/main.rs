@@ -856,6 +856,7 @@ fn folder_json(node: FolderNode) -> Value {
         "parentId": node.parent_id,
         "name": node.name,
         "directDuplicateFiles": node.direct_duplicate_files,
+        "directFileCount": node.direct_file_count,
         "tag": match node.tag {
             Some(FolderTag::Clear) => Some("clear"),
             Some(FolderTag::Resolved) => Some("resolved"),
