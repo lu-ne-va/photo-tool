@@ -1,7 +1,9 @@
+import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
-import { formatSize } from "../format"
-import { isPhotoPath } from "../photos"
+import { formatContentCreated, formatSize } from "../format"
+import { isPhotoPath, showsGeneratedPreview } from "../photos"
+import { GeneratedTag, MemberLightbox } from "./MemberLightbox"
 
 export type Member = {
   id: number
@@ -12,6 +14,7 @@ export type Member = {
   checked: boolean
   resolved: boolean
   bar: number | null
+  contentCreated: string | null
 }
 
 export type GroupDetailData = {
@@ -22,32 +25,16 @@ export type GroupDetailData = {
 
 type GroupDetailProps = {
   detail: GroupDetailData
-  previewMemberId: number
-  onPreview: (memberId: number) => void
   onToggle: (memberId: number, checked: boolean) => void
   onDelete: () => void
 }
 
-export function GroupDetail({
-  detail,
-  previewMemberId,
-  onPreview,
-  onToggle,
-  onDelete,
-}: GroupDetailProps) {
-  const preview = detail.members.find((member) => member.id === previewMemberId)
+export function GroupDetail({ detail, onToggle, onDelete }: GroupDetailProps) {
+  const [openMemberId, setOpenMemberId] = useState<number | null>(null)
   const canDelete = detail.members.some((member) => member.checked)
+  const lightboxOpen = detail.members.some((member) => member.id === openMemberId)
   return (
     <div className="flex flex-col gap-4">
-      {preview && isPhotoPath(preview.relativePath) && (
-        <div className="flex h-80 w-full items-center justify-center rounded-lg bg-muted">
-          <img
-            src={`/api/members/${preview.id}/preview`}
-            alt={preview.relativePath}
-            className="max-h-full max-w-full object-contain"
-          />
-        </div>
-      )}
       <ul className="m-0 flex list-none flex-col gap-2 p-0">
         {detail.members.map((member) => (
           <li
@@ -61,12 +48,18 @@ export function GroupDetail({
               aria-label={member.relativePath}
             />
             {isPhotoPath(member.relativePath) && (
-              <button type="button" onClick={() => onPreview(member.id)} className="shrink-0">
+              <button
+                type="button"
+                className="relative size-36 shrink-0"
+                aria-label={`Open ${member.relativePath}`}
+                onClick={() => setOpenMemberId(member.id)}
+              >
                 <img
                   src={`/api/members/${member.id}/thumb`}
                   alt=""
-                  className="size-12 rounded object-cover"
+                  className="size-full rounded bg-white object-contain"
                 />
+                {showsGeneratedPreview(member.relativePath) && <GeneratedTag />}
               </button>
             )}
             <div className="flex min-w-0 flex-col">
@@ -77,6 +70,11 @@ export function GroupDetail({
               <span className="text-sm text-muted-foreground">
                 {formatSize(member.size)} · {member.percent}% · {member.kind}
               </span>
+              {member.contentCreated && (
+                <span className="text-sm text-muted-foreground">
+                  {formatContentCreated(member.contentCreated)}
+                </span>
+              )}
             </div>
           </li>
         ))}
@@ -84,6 +82,15 @@ export function GroupDetail({
       <Button type="button" disabled={!canDelete} onClick={onDelete}>
         Delete selected
       </Button>
+      {lightboxOpen && openMemberId !== null && (
+        <MemberLightbox
+          members={detail.members}
+          openMemberId={openMemberId}
+          onOpenMemberId={setOpenMemberId}
+          onToggle={onToggle}
+          onClose={() => setOpenMemberId(null)}
+        />
+      )}
     </div>
   )
 }
