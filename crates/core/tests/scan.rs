@@ -169,6 +169,12 @@ fn scan_groups_fixture_and_skips_unreadable_and_shortcut() {
         .iter()
         .any(|member| member.path.ends_with("outside.jpg"))));
     assert!(store.progress(outcome.scope_id).unwrap().skipped >= 1);
+    let thumbs = jpeg_thumbnails(&db, outcome.scope_id);
+    assert!(
+        !thumbs.is_empty(),
+        "decoded photo thumbnail missing beside the database"
+    );
+    assert!(image::open(&thumbs[0]).is_ok());
 }
 
 #[test]
@@ -187,6 +193,85 @@ fn unchanged_file_is_not_hashed_again() {
     })
     .unwrap();
     assert_eq!(hashed.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn cached_unreadable_file_is_skipped_and_readable_groups_remain() {
+    let dir = TempDir::new("cached-unreadable");
+    let root = dir.path("root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("keep-a.txt"), b"same-note").unwrap();
+    fs::write(root.join("keep-b.txt"), b"same-note").unwrap();
+    let locked = root.join("locked.txt");
+    fs::write(&locked, b"was-readable").unwrap();
+    let store = open_store(&dir.path("cache.sqlite")).unwrap();
+
+    run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let _unlock = UnlockOnDrop(locked);
+
+    let hashed = Arc::new(AtomicU64::new(0));
+    let hashed_progress = Arc::clone(&hashed);
+    let outcome = run_scan(&store, &root, &AtomicBool::new(false), |progress| {
+        hashed_progress.store(progress.files_hashed, Ordering::SeqCst);
+    })
+    .unwrap();
+    assert_eq!(hashed.load(Ordering::SeqCst), 0);
+    assert!(store.progress(outcome.scope_id).unwrap().skipped >= 1);
+    let groups = store.groups(outcome.scope_id).unwrap();
+    assert!(has_exact_pair(&groups, "keep-a.txt"));
+    assert!(!groups.iter().any(|group| group
+        .members
+        .iter()
+        .any(|member| member.path.ends_with("locked.txt"))));
+}
+
+#[test]
+fn photo_decoded_only_through_sips_gets_a_jpeg_thumbnail() {
+    let dir = TempDir::new("tiff-thumb");
+    let root = dir.path("root");
+    fs::create_dir_all(&root).unwrap();
+    let jpeg = dir.path("source.jpg");
+    save_jpeg(&photo(), &jpeg, 95);
+    let tiff = root.join("shot-a.tiff");
+    let converted = std::process::Command::new("sips")
+        .args(["-s", "format", "tiff"])
+        .arg(&jpeg)
+        .arg("--out")
+        .arg(&tiff)
+        .output()
+        .unwrap();
+    assert!(converted.status.success());
+    fs::copy(&tiff, root.join("shot-b.tiff")).unwrap();
+    assert!(image::open(&tiff).is_err());
+
+    let db = dir.path("cache.sqlite");
+    let store = open_store(&db).unwrap();
+    let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    assert!(has_exact_pair(
+        &store.groups(outcome.scope_id).unwrap(),
+        "shot-a.tiff"
+    ));
+    let thumbs = jpeg_thumbnails(&db, outcome.scope_id);
+    assert!(
+        !thumbs.is_empty(),
+        "sips-decoded photo thumbnail missing beside the database"
+    );
+    assert!(image::open(&thumbs[0]).is_ok());
+}
+
+fn jpeg_thumbnails(database: &Path, scope_id: i64) -> Vec<PathBuf> {
+    let dir = database.parent().unwrap().join(scope_id.to_string());
+    let mut thumbs = Vec::new();
+    let entries = fs::read_dir(&dir).unwrap();
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "jpg") {
+            thumbs.push(path);
+        }
+    }
+    thumbs.sort();
+    thumbs
 }
 
 #[test]

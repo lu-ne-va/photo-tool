@@ -13,9 +13,13 @@ pub enum SimilarError {
 }
 
 pub fn similarity_percent(candidate: &Path, reference: &Path) -> Result<u8, SimilarError> {
-    let candidate = decode(candidate)?;
-    let reference = decode(reference)?;
+    let candidate = decoded_image(candidate)?;
+    let reference = decoded_image(reference)?;
     Ok(best_percent(&candidate, &reference))
+}
+
+pub(crate) fn decoded_image(path: &Path) -> Result<DynamicImage, SimilarError> {
+    decode(path)
 }
 
 fn best_percent(candidate: &DynamicImage, reference: &DynamicImage) -> u8 {

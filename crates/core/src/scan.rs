@@ -1,10 +1,12 @@
+use std::collections::HashMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::assemble_groups;
 use crate::group::ScoredPhoto;
-use crate::hash::{content_hash, group_exact, HashError};
-use crate::similar::similarity_percent;
+use crate::hash::{content_hash, ContentHash, ExactGroup, HashError};
+use crate::similar::{decoded_image, similarity_percent};
 use crate::store::{Store, StoreError};
 use crate::walk::{list_files, FileEntry, WalkError};
 
@@ -26,7 +28,6 @@ pub struct ScanOutcome {
 pub enum ScanError {
     Walk(WalkError),
     Store(StoreError),
-    Hash(HashError),
     Io { path: PathBuf, message: String },
 }
 
@@ -42,7 +43,7 @@ pub fn run_scan(
     })?;
     let files = list_files(&root)?;
     let mut progress = Progress::default();
-    let mut ready = Vec::new();
+    let mut hashed = Vec::new();
     let mut stopped = false;
 
     for file in files {
@@ -51,17 +52,14 @@ pub fn run_scan(
             break;
         }
         progress.files_seen += 1;
-        if store
-            .cached_hash(&file.path, file.size, file.modified_ms)
-            .is_some()
-        {
-            ready.push(file);
+        if let Some(hash) = store.cached_hash(&file.path, file.size, file.modified_ms) {
+            hashed.push((file, hash));
         } else {
             match content_hash(&file.path) {
                 Ok(hash) => {
                     store.save_hash(&file.path, file.size, file.modified_ms, &hash)?;
                     progress.files_hashed += 1;
-                    ready.push(file);
+                    hashed.push((file, hash));
                 }
                 Err(HashError::Io { .. }) => {
                     progress.skipped += 1;
@@ -74,8 +72,10 @@ pub fn run_scan(
         stopped = true;
     }
 
-    let exact = group_exact(&ready)?;
-    let photos = scored_photos(store, &ready);
+    let readable = readable_files(&hashed, &mut progress);
+    on_progress(progress);
+    let exact = exact_groups_from_hashes(&readable);
+    let photos = scored_photos(&readable);
     let compared = AtomicU64::new(0);
     let groups = assemble_groups(
         exact,
@@ -95,19 +95,59 @@ pub fn run_scan(
     Ok(ScanOutcome { scope_id, stopped })
 }
 
-fn scored_photos(store: &Store, files: &[FileEntry]) -> Vec<ScoredPhoto> {
+/// Opens each file and drops the handle without reading bytes. Cache hits keep the
+/// stored BLAKE3. An open failure is skipped so one unreadable file does not abort the scan.
+fn readable_files(
+    hashed: &[(FileEntry, ContentHash)],
+    progress: &mut Progress,
+) -> Vec<(FileEntry, ContentHash)> {
+    let mut readable = Vec::with_capacity(hashed.len());
+    for (file, hash) in hashed {
+        match File::open(&file.path) {
+            Ok(opened) => {
+                drop(opened);
+                readable.push((file.clone(), hash.clone()));
+            }
+            Err(_) => progress.skipped += 1,
+        }
+    }
+    readable
+}
+
+fn exact_groups_from_hashes(files: &[(FileEntry, ContentHash)]) -> Vec<ExactGroup> {
+    let mut by_key: HashMap<(u64, &str), Vec<PathBuf>> = HashMap::new();
+    for (file, hash) in files {
+        by_key
+            .entry((file.size, hash.0.as_str()))
+            .or_default()
+            .push(file.path.clone());
+    }
+    let mut groups = Vec::new();
+    for ((size, hash), mut paths) in by_key {
+        if paths.len() < 2 {
+            continue;
+        }
+        paths.sort();
+        groups.push(ExactGroup {
+            hash: ContentHash(hash.to_string()),
+            size,
+            paths,
+        });
+    }
+    groups.sort_by(|left, right| left.paths[0].cmp(&right.paths[0]));
+    groups
+}
+
+fn scored_photos(files: &[(FileEntry, ContentHash)]) -> Vec<ScoredPhoto> {
     let mut photos = Vec::new();
-    for file in files {
+    for (file, hash) in files {
         if !is_photo(&file.path) {
             continue;
         }
-        let Some(hash) = store.cached_hash(&file.path, file.size, file.modified_ms) else {
-            continue;
-        };
         photos.push(ScoredPhoto {
             path: file.path.clone(),
             size: file.size,
-            hash,
+            hash: hash.clone(),
         });
     }
     photos
@@ -139,7 +179,7 @@ fn write_thumbnails(
         if !is_photo(path) {
             continue;
         }
-        let Ok(image) = image::open(path) else {
+        let Ok(image) = decoded_image(path) else {
             continue;
         };
         std::fs::create_dir_all(&dir).map_err(|err| ScanError::Io {
@@ -175,11 +215,5 @@ impl From<WalkError> for ScanError {
 impl From<StoreError> for ScanError {
     fn from(err: StoreError) -> Self {
         ScanError::Store(err)
-    }
-}
-
-impl From<HashError> for ScanError {
-    fn from(err: HashError) -> Self {
-        ScanError::Hash(err)
     }
 }
