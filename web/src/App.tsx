@@ -234,6 +234,10 @@ export default function App() {
     groupSelection.current += 1
     setError(null)
     setTrashErrors([])
+    setProgress(null)
+    setRunId(null)
+    setScanning(false)
+    setStopping(false)
     setDetail(null)
     setGroups([])
     setSelectedFolderId(null)
