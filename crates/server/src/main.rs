@@ -16,8 +16,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use photo_core::{
     app_support_dir, ensure_thumbnail, folder_tree, group_detail, groups_for_folder, move_to_trash,
-    open_store, run_scan, FolderNode, FolderTag, MemberKind, MemberView, Progress, ScanError,
-    Store, StoreError, WalkError,
+    open_store, rename_member, run_scan, FolderNode, FolderTag, MemberKind, MemberView, Progress,
+    RenameError, ScanError, Store, StoreError, WalkError,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
@@ -87,6 +87,11 @@ struct ResolvedRequest {
 #[derive(Deserialize)]
 struct CheckedRequest {
     checked: bool,
+}
+
+#[derive(Deserialize)]
+struct NameRequest {
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -207,6 +212,7 @@ fn router(app: App) -> Router {
         .route("/api/groups/:group_id", get(group))
         .route("/api/groups/:group_id/trash", post(trash_group))
         .route("/api/members/:member_id/checked", post(post_checked))
+        .route("/api/members/:member_id/name", post(post_name))
         .route("/api/members/:member_id/thumb", get(thumb))
         .route("/api/members/:member_id/preview", get(preview))
         .fallback(frontend)
@@ -327,7 +333,8 @@ async fn scan_progress(
         }
         if !run.finished.load(Ordering::SeqCst) {
             let progress = *run.progress.lock().expect("progress lock");
-            return Ok(Json(progress_json(progress, false, false)));
+            let stopped = run.stop.load(Ordering::SeqCst) || run.stopped.load(Ordering::SeqCst);
+            return Ok(Json(progress_json(progress, stopped, false)));
         }
     }
     let store = Arc::clone(&app.store);
@@ -435,6 +442,21 @@ async fn group(
     Ok(Json(group_json(detail)))
 }
 
+async fn post_name(
+    State(app): State<App>,
+    AxumPath(member_id): AxumPath<i64>,
+    Json(body): Json<NameRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let store = Arc::clone(&app.store);
+    let name = body.name;
+    let relative_path = blocking(move || {
+        let guard = store.lock().expect("store lock");
+        rename_member(&guard, member_id, &name).map_err(map_rename)
+    })
+    .await?;
+    Ok(Json(json!({ "relativePath": relative_path })))
+}
+
 async fn post_checked(
     State(app): State<App>,
     AxumPath(member_id): AxumPath<i64>,
@@ -478,13 +500,15 @@ async fn thumb(
     })
     .await?;
     let database = app.database.clone();
-    let bytes = blocking(move || {
+    let (bytes, content_type) = blocking(move || {
         let thumb = ensure_thumbnail(&database, scope_id, member_id, &path)
             .map_err(|err| ApiError::not_found(scan_error_message(&err)))?;
-        read_file(&thumb)
+        let content_type = content_type_for(&thumb);
+        let bytes = read_file(&thumb)?;
+        Ok((bytes, content_type))
     })
     .await?;
-    Ok(bytes_response(bytes, "image/jpeg"))
+    Ok(bytes_response(bytes, content_type))
 }
 
 async fn preview(
@@ -769,11 +793,23 @@ fn member_json(member: &MemberView) -> Value {
         "kind": match member.kind {
             MemberKind::Exact => "exact",
             MemberKind::Similar => "similar",
+            MemberKind::Name => "name",
         },
         "checked": member.checked,
         "resolved": member.resolved,
         "bar": member.bar,
+        "contentCreated": member.content_created,
+        "fileCreated": member.file_created,
+        "fileModified": member.file_modified,
     })
+}
+
+fn map_rename(err: RenameError) -> ApiError {
+    match err {
+        RenameError::Rejected(message) => ApiError::bad_request(message),
+        RenameError::Missing => ApiError::not_found("unknown member"),
+        RenameError::Failed { message, .. } => ApiError::bad_request(message),
+    }
 }
 
 fn map_store(err: StoreError) -> ApiError {

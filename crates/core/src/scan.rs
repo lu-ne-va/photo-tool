@@ -1,12 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::assemble_groups;
-use crate::group::ScoredPhoto;
+use image::DynamicImage;
+
+use crate::{groups_from_exact, with_name_matches, NameCandidate};
 use crate::hash::{content_hash, prefix_hash, ContentHash, ExactGroup, HashError};
-use crate::similar::{decoded_image, photo_print, print_percent, PhotoPrint};
 use crate::store::{Store, StoreError};
 use crate::walk::{list_files_with_skips, FileEntry, WalkError};
 
@@ -47,45 +49,38 @@ pub fn run_scan(
         ..Progress::default()
     };
     on_progress(progress);
-    let (hashed, mut stopped) = hash_files(store, listed.files, stop, &mut progress, &on_progress)?;
+    let (hashed, confirmed, mut stopped) =
+        hash_files(store, listed.files, stop, &mut progress, &on_progress)?;
     if stop.load(Ordering::SeqCst) {
         stopped = true;
     }
 
     let readable = readable_files(&hashed, &mut progress);
     on_progress(progress);
-    let exact = exact_groups_from_hashes(&readable);
-    let photos = scored_photos(&readable);
-    let mut prints: HashMap<PathBuf, PhotoPrint> = HashMap::new();
-    for photo in &photos {
-        if stop.load(Ordering::SeqCst) {
-            stopped = true;
-            break;
-        }
-        if let Ok(print) = photo_print(&photo.path) {
-            prints.insert(photo.path.clone(), print);
-        }
-        progress.photos_compared += 1;
-        on_progress(progress);
-    }
-    let photos_for_groups: Vec<_> = if stopped {
-        photos
+    let exact_files: Vec<_> = if stopped {
+        readable
             .iter()
-            .filter(|photo| prints.contains_key(&photo.path))
+            .filter(|(file, _)| confirmed.contains(&file.path))
             .cloned()
             .collect()
     } else {
-        photos
+        readable.clone()
     };
-    let groups = assemble_groups(exact, &photos_for_groups, |candidate, reference| {
-        match (prints.get(candidate), prints.get(reference)) {
-            (Some(left), Some(right)) => Some(print_percent(left, right)),
-            _ => None,
-        }
-    });
+    let exact = exact_groups_from_hashes(&exact_files);
+    let photos: Vec<NameCandidate> = readable
+        .iter()
+        .filter(|(file, _)| is_photo(&file.path))
+        .map(|(file, _)| NameCandidate {
+            path: file.path.clone(),
+            size: file.size,
+        })
+        .collect();
+    let groups = with_name_matches(groups_from_exact(exact), &photos);
 
     let (scope_id, members) = store.write_scan(&root, &groups, progress, stopped)?;
-    write_thumbnails(store, scope_id, &members)?;
+    if !stopped {
+        write_thumbnails(store, scope_id, &members)?;
+    }
     Ok(ScanOutcome { scope_id, stopped })
 }
 
@@ -98,9 +93,10 @@ fn hash_files(
     stop: &AtomicBool,
     progress: &mut Progress,
     on_progress: &impl Fn(Progress),
-) -> Result<(Vec<(FileEntry, ContentHash)>, bool), ScanError> {
+) -> Result<(Vec<(FileEntry, ContentHash)>, HashSet<PathBuf>, bool), ScanError> {
     let mut stopped = false;
     let mut hashed = Vec::new();
+    let mut confirmed = HashSet::new();
     let mut cached_by_size: HashMap<u64, Vec<FileEntry>> = HashMap::new();
     let mut pending: HashMap<(u64, String), Vec<FileEntry>> = HashMap::new();
 
@@ -151,6 +147,7 @@ fn hash_files(
                 Ok(hash) => {
                     store.save_hash(&file.path, file.size, file.modified_ms, &hash)?;
                     progress.files_hashed += 1;
+                    confirmed.insert(file.path.clone());
                     hashed.push((file, hash));
                 }
                 Err(HashError::Io { .. }) => progress.skipped += 1,
@@ -161,7 +158,7 @@ fn hash_files(
     if stop.load(Ordering::SeqCst) {
         stopped = true;
     }
-    Ok((hashed, stopped))
+    Ok((hashed, confirmed, stopped))
 }
 
 fn prefix_matches_cached(
@@ -220,27 +217,27 @@ fn exact_groups_from_hashes(files: &[(FileEntry, ContentHash)]) -> Vec<ExactGrou
     groups
 }
 
-fn scored_photos(files: &[(FileEntry, ContentHash)]) -> Vec<ScoredPhoto> {
-    let mut photos = Vec::new();
-    for (file, hash) in files {
-        if !is_photo(&file.path) {
-            continue;
-        }
-        photos.push(ScoredPhoto {
-            path: file.path.clone(),
-            size: file.size,
-            hash: hash.clone(),
-        });
-    }
-    photos
+const GENERATED_WIDTH: u32 = 500;
+
+fn browser_shows_image(path: &Path) -> bool {
+    matches!(
+        extension(path).as_deref(),
+        Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp")
+    )
+}
+
+fn extension(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
 }
 
 fn is_photo(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+    let Some(ext) = extension(path) else {
         return false;
     };
     matches!(
-        ext.to_ascii_lowercase().as_str(),
+        ext.as_str(),
         "jpg"
             | "jpeg"
             | "png"
@@ -297,6 +294,62 @@ mod tests {
     }
 }
 
+fn decoded_image(path: &Path) -> Result<DynamicImage, ScanError> {
+    match image::open(path) {
+        Ok(img) => Ok(img),
+        Err(err) => decode_with_sips(path, &err.to_string()),
+    }
+}
+
+fn decode_with_sips(path: &Path, image_error: &str) -> Result<DynamicImage, ScanError> {
+    let out = temp_jpeg_path();
+    let converted = Command::new("sips")
+        .args(["-s", "format", "jpeg"])
+        .arg(path)
+        .arg("--out")
+        .arg(&out)
+        .output();
+    let decoded = match converted {
+        Ok(output) if output.status.success() => match image::open(&out) {
+            Ok(img) => Ok(img),
+            Err(err) => Err(decode_error(path, err.to_string())),
+        },
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            let message = if detail.is_empty() {
+                image_error.to_string()
+            } else {
+                detail.to_string()
+            };
+            Err(decode_error(path, message))
+        }
+        Err(err) => Err(decode_error(path, format!("{image_error}; {err}"))),
+    };
+    let _ = std::fs::remove_file(&out);
+    decoded
+}
+
+fn temp_jpeg_path() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "photo-tool-sips-{nanos}-{id}-{}.jpg",
+        std::process::id()
+    ))
+}
+
+fn decode_error(path: &Path, message: String) -> ScanError {
+    ScanError::Io {
+        path: path.to_path_buf(),
+        message,
+    }
+}
+
 fn write_thumbnails(
     store: &Store,
     scope_id: i64,
@@ -310,24 +363,10 @@ fn write_thumbnails(
         })?;
     }
     for (file_id, path) in members {
-        if !is_photo(path) {
+        if browser_shows_image(path) || !is_photo(path) {
             continue;
         }
-        let Ok(image) = decoded_image(path) else {
-            continue;
-        };
-        std::fs::create_dir_all(&dir).map_err(|err| ScanError::Io {
-            path: dir.clone(),
-            message: err.to_string(),
-        })?;
-        let dest = dir.join(format!("{file_id}.jpg"));
-        image
-            .thumbnail(320, 320)
-            .save(&dest)
-            .map_err(|err| ScanError::Io {
-                path: dest,
-                message: err.to_string(),
-            })?;
+        let _ = ensure_thumbnail(store.database_path(), scope_id, *file_id, path);
     }
     Ok(())
 }
@@ -338,6 +377,15 @@ pub fn ensure_thumbnail(
     member_id: i64,
     source: &Path,
 ) -> Result<PathBuf, ScanError> {
+    if browser_shows_image(source) {
+        if source.is_file() {
+            return Ok(source.to_path_buf());
+        }
+        return Err(ScanError::Io {
+            path: source.to_path_buf(),
+            message: "photo is missing".to_string(),
+        });
+    }
     let dest = thumbnail_dir(database, scope_id).join(format!("{member_id}.jpg"));
     if dest.is_file() {
         return Ok(dest);
@@ -348,9 +396,7 @@ pub fn ensure_thumbnail(
             message: "not a photo".to_string(),
         });
     }
-    let image = decoded_image(source).map_err(|err| match err {
-        crate::similar::SimilarError::Decode { path, message } => ScanError::Io { path, message },
-    })?;
+    let image = generated_preview(decoded_image(source)?);
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|err| ScanError::Io {
@@ -359,14 +405,24 @@ pub fn ensure_thumbnail(
             })?;
         }
     }
-    image
-        .thumbnail(320, 320)
-        .save(&dest)
-        .map_err(|err| ScanError::Io {
-            path: dest.clone(),
-            message: err.to_string(),
-        })?;
+    image.save(&dest).map_err(|err| ScanError::Io {
+        path: dest.clone(),
+        message: err.to_string(),
+    })?;
     Ok(dest)
+}
+
+fn generated_preview(image: DynamicImage) -> DynamicImage {
+    if image.width() <= GENERATED_WIDTH {
+        return image;
+    }
+    let height = u64::from(image.height()) * u64::from(GENERATED_WIDTH) / u64::from(image.width());
+    let height = u32::try_from(height).unwrap_or(1).max(1);
+    image.resize(
+        GENERATED_WIDTH,
+        height,
+        image::imageops::FilterType::Triangle,
+    )
 }
 
 fn thumbnail_dir(database: &Path, scope_id: i64) -> PathBuf {

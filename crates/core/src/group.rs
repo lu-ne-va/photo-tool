@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::hash::ExactGroup;
@@ -6,6 +7,7 @@ use crate::hash::ExactGroup;
 pub enum MemberKind {
     Exact,
     Similar,
+    Name,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,137 @@ fn name_stem(path: &str) -> String {
         _ => name,
     };
     without_ext.to_lowercase().replace(' ', "")
+}
+
+pub struct NameCandidate {
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+pub fn with_name_matches(groups: Vec<Group>, photos: &[NameCandidate]) -> Vec<Group> {
+    let mut parent: Vec<usize> = (0..photos.len()).collect();
+    for left in 0..photos.len() {
+        for right in (left + 1)..photos.len() {
+            if file_names_match(
+                &photos[left].path.to_string_lossy(),
+                &photos[right].path.to_string_lossy(),
+            ) {
+                union(&mut parent, left, right);
+            }
+        }
+    }
+
+    let mut component: HashMap<usize, Vec<usize>> = HashMap::new();
+    for index in 0..photos.len() {
+        component.entry(find(&mut parent, index)).or_default().push(index);
+    }
+
+    let mut slots: Vec<Option<Group>> = groups.into_iter().map(Some).collect();
+    let mut path_group: HashMap<PathBuf, usize> = HashMap::new();
+    for (index, group) in slots.iter().enumerate() {
+        if let Some(group) = group {
+            for member in &group.members {
+                path_group.insert(member.path.clone(), index);
+            }
+        }
+    }
+
+    for indices in component.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let mut touched: Vec<usize> = indices
+            .iter()
+            .filter_map(|index| path_group.get(&photos[*index].path).copied())
+            .collect();
+        touched.sort_unstable();
+        touched.dedup();
+        let newcomers: Vec<&NameCandidate> = indices
+            .iter()
+            .filter(|index| !path_group.contains_key(&photos[**index].path))
+            .map(|index| &photos[*index])
+            .collect();
+        if touched.is_empty() && newcomers.len() < 2 {
+            continue;
+        }
+        if touched.is_empty() {
+            let mut members: Vec<Member> = newcomers
+                .iter()
+                .map(|photo| Member {
+                    path: photo.path.clone(),
+                    size: photo.size,
+                    percent: 0,
+                    kind: MemberKind::Name,
+                })
+                .collect();
+            members.sort_by(|left, right| left.path.cmp(&right.path));
+            let mut group = Group {
+                largest_path: PathBuf::new(),
+                members,
+                reclaimable_bytes: 0,
+            };
+            set_largest(&mut group);
+            slots.push(Some(group));
+            continue;
+        }
+        let dest = touched[0];
+        for other in touched.iter().skip(1) {
+            if let Some(group) = slots[*other].take() {
+                let slot = slots[dest].as_mut().expect("destination group");
+                slot.reclaimable_bytes = slot.reclaimable_bytes.saturating_add(group.reclaimable_bytes);
+                slot.members.extend(group.members);
+            }
+        }
+        let slot = slots[dest].as_mut().expect("destination group");
+        for photo in newcomers {
+            slot.members.push(Member {
+                path: photo.path.clone(),
+                size: photo.size,
+                percent: 0,
+                kind: MemberKind::Name,
+            });
+        }
+        slot.members.sort_by(|left, right| left.path.cmp(&right.path));
+        set_largest(slot);
+    }
+
+    let mut groups: Vec<Group> = slots.into_iter().flatten().collect();
+    groups.sort_by(|left, right| {
+        right
+            .reclaimable_bytes
+            .cmp(&left.reclaimable_bytes)
+            .then_with(|| left.largest_path.cmp(&right.largest_path))
+    });
+    groups
+}
+
+fn set_largest(group: &mut Group) {
+    let max_size = group.members.iter().map(|member| member.size).max().unwrap_or(0);
+    if let Some(path) = group
+        .members
+        .iter()
+        .filter(|member| member.size == max_size)
+        .map(|member| &member.path)
+        .min()
+    {
+        group.largest_path = path.clone();
+    }
+}
+
+fn find(parent: &mut [usize], mut index: usize) -> usize {
+    while parent[index] != index {
+        parent[index] = parent[parent[index]];
+        index = parent[index];
+    }
+    index
+}
+
+fn union(parent: &mut [usize], left: usize, right: usize) {
+    let left = find(parent, left);
+    let right = find(parent, right);
+    if left != right {
+        parent[right] = left;
+    }
 }
 
 pub fn groups_from_exact(exact: Vec<ExactGroup>) -> Vec<Group> {

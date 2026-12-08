@@ -1,4 +1,4 @@
-use core::{list_files, open_store, run_scan, Group, MemberKind};
+use core::{folder_tree, group_detail, groups_for_folder, list_files, open_store, run_scan, Group, MemberKind};
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
 use std::fs::{self, File};
@@ -101,19 +101,6 @@ fn has_exact_pair(groups: &[Group], name: &str) -> bool {
     })
 }
 
-fn member_percent(groups: &[Group], name: &str) -> u8 {
-    groups
-        .iter()
-        .find_map(|group| {
-            group
-                .members
-                .iter()
-                .find(|member| member.path.ends_with(name))
-                .map(|member| member.percent)
-        })
-        .unwrap_or(0)
-}
-
 #[test]
 fn scan_groups_fixture_and_skips_unreadable_and_shortcut() {
     let dir = TempDir::new("fixture");
@@ -165,24 +152,24 @@ fn scan_groups_fixture_and_skips_unreadable_and_shortcut() {
     assert!(has_exact_pair(&groups, "photo.jpg"));
     assert!(has_exact_pair(&groups, "movie.mp4"));
     assert!(has_exact_pair(&groups, "note.txt"));
-    assert!(member_percent(&groups, "crop.jpg") >= 70);
-    assert!(member_percent(&groups, "turned.jpg") >= 70);
-    assert!(member_percent(&groups, "recompressed.jpg") >= 70);
-    assert!(!groups.iter().any(|group| group
-        .members
-        .iter()
-        .any(|member| member.path.ends_with("checker.jpg"))));
+    for name in ["crop.jpg", "turned.jpg", "recompressed.jpg", "checker.jpg"] {
+        assert!(
+            !groups.iter().any(|group| group
+                .members
+                .iter()
+                .any(|member| member.path.ends_with(name))),
+            "{name} is not an exact copy"
+        );
+    }
     assert!(!groups.iter().any(|group| group
         .members
         .iter()
         .any(|member| member.path.ends_with("outside.jpg"))));
     assert!(store.progress(outcome.scope_id).unwrap().skipped >= 1);
-    let thumbs = jpeg_thumbnails(&db, outcome.scope_id);
     assert!(
-        !thumbs.is_empty(),
-        "decoded photo thumbnail missing beside the database"
+        jpeg_thumbnails(&db, outcome.scope_id).is_empty(),
+        "a jpeg the browser can show should not get a generated image"
     );
-    assert!(image::open(&thumbs[0]).is_ok());
 }
 
 #[test]
@@ -240,7 +227,11 @@ fn photo_decoded_only_through_sips_gets_a_jpeg_thumbnail() {
     let root = dir.path("root");
     fs::create_dir_all(&root).unwrap();
     let jpeg = dir.path("source.jpg");
-    save_jpeg(&photo(), &jpeg, 95);
+    save_jpeg(
+        &RgbImage::from_pixel(800, 200, Rgb([10, 20, 30])),
+        &jpeg,
+        95,
+    );
     let tiff = root.join("shot-a.tiff");
     let converted = std::process::Command::new("sips")
         .args(["-s", "format", "tiff"])
@@ -261,15 +252,14 @@ fn photo_decoded_only_through_sips_gets_a_jpeg_thumbnail() {
         "shot-a.tiff"
     ));
     let thumbs = jpeg_thumbnails(&db, outcome.scope_id);
-    assert!(
-        !thumbs.is_empty(),
-        "sips-decoded photo thumbnail missing beside the database"
-    );
-    assert!(image::open(&thumbs[0]).is_ok());
+    assert_eq!(thumbs.len(), 2, "one generated image per tiff");
+    let generated = image::open(&thumbs[0]).unwrap();
+    assert_eq!(generated.width(), 500);
+    assert_eq!(generated.height(), 125);
 }
 
 #[test]
-fn unique_original_and_crop_form_one_group() {
+fn a_crop_is_not_an_exact_group() {
     let dir = TempDir::new("crop-only");
     let root = dir.path("root");
     fs::create_dir_all(&root).unwrap();
@@ -284,14 +274,10 @@ fn unique_original_and_crop_form_one_group() {
     let store = open_store(&dir.path("cache.sqlite")).unwrap();
     let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
     let groups = store.groups(outcome.scope_id).unwrap();
-    assert_eq!(
-        groups.len(),
-        1,
-        "original and crop should be one group: {groups:?}"
+    assert!(
+        groups.is_empty(),
+        "a crop is not an exact copy: {groups:?}"
     );
-    assert!(groups[0].largest_path.ends_with("original.jpg"));
-    assert!(member_percent(&groups, "crop.jpg") >= 70);
-    assert!(member_percent(&groups, "original.jpg") >= 70);
 }
 
 #[test]
@@ -373,7 +359,9 @@ fn unreadable_subdirectory_does_not_fail_list_files_or_run_scan() {
 fn jpeg_thumbnails(database: &Path, scope_id: i64) -> Vec<PathBuf> {
     let dir = database.parent().unwrap().join(scope_id.to_string());
     let mut thumbs = Vec::new();
-    let entries = fs::read_dir(&dir).unwrap();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return thumbs;
+    };
     for entry in entries {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|ext| ext == "jpg") {
@@ -385,7 +373,7 @@ fn jpeg_thumbnails(database: &Path, scope_id: i64) -> Vec<PathBuf> {
 }
 
 #[test]
-fn stopped_scan_still_writes_photo_thumbnails() {
+fn stopped_scan_keeps_the_pair_without_waiting_to_thumbnail_it() {
     let dir = TempDir::new("stop-thumb");
     let root = dir.path("root");
     fs::create_dir_all(&root).unwrap();
@@ -404,12 +392,41 @@ fn stopped_scan_still_writes_photo_thumbnails() {
     })
     .unwrap();
     assert!(outcome.stopped);
-    let thumbs = jpeg_thumbnails(&db, outcome.scope_id);
+    assert!(has_exact_pair(
+        &store.groups(outcome.scope_id).unwrap(),
+        "a-one.jpg"
+    ));
+}
+
+#[test]
+fn stopped_rescan_does_not_republish_cached_exact_groups() {
+    let dir = TempDir::new("stop-cache");
+    let root = dir.path("root");
+    fs::create_dir_all(&root).unwrap();
+    let image = photo();
+    save_jpeg(&image, &root.join("a-one.jpg"), 90);
+    save_jpeg(&image, &root.join("a-two.jpg"), 90);
+    let store = open_store(&dir.path("cache.sqlite")).unwrap();
+
+    let finished = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    assert!(!finished.stopped);
+    assert!(has_exact_pair(
+        &store.groups(finished.scope_id).unwrap(),
+        "a-one.jpg"
+    ));
+
+    let stop = AtomicBool::new(false);
+    let outcome = run_scan(&store, &root, &stop, |progress| {
+        if progress.files_seen >= 2 {
+            stop.store(true, Ordering::SeqCst);
+        }
+    })
+    .unwrap();
+    assert!(outcome.stopped);
     assert!(
-        !thumbs.is_empty(),
-        "stopped scan left photo thumbnails missing"
+        store.groups(outcome.scope_id).unwrap().is_empty(),
+        "a stopped rescan republished exact groups from the hash cache"
     );
-    assert!(image::open(&thumbs[0]).is_ok());
 }
 
 #[test]
@@ -436,4 +453,44 @@ fn stop_keeps_the_pair_already_hashed_and_leaves_every_file_on_disk() {
     for entry in &before {
         assert!(entry.path.exists());
     }
+}
+
+#[test]
+fn renamed_jpegs_group_by_name_and_skip_other_types() {
+    let dir = TempDir::new("name-match");
+    let root = dir.path("root");
+    fs::create_dir_all(&root).unwrap();
+    save_jpeg(&photo(), &root.join("photo-1.jpg"), 90);
+    save_jpeg(&checkerboard(), &root.join("photo-1(copy).jpg"), 90);
+    save_jpeg(
+        &RgbImage::from_pixel(8, 8, Rgb([9, 9, 9])),
+        &root.join("photo-1(copy)(copy).jpg"),
+        90,
+    );
+    fs::write(root.join("photo-1.txt"), b"notes").unwrap();
+    fs::write(root.join("photo-1.mov"), b"not-a-photo").unwrap();
+
+    let db = dir.path("cache.sqlite");
+    let store = open_store(&db).unwrap();
+    let outcome = run_scan(&store, &root, &AtomicBool::new(false), |_| {}).unwrap();
+    let groups = store.groups(outcome.scope_id).unwrap();
+    assert_eq!(groups.len(), 1);
+    let names: Vec<_> = groups[0]
+        .members
+        .iter()
+        .map(|member| member.path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "photo-1(copy)(copy).jpg".to_string(),
+            "photo-1(copy).jpg".to_string(),
+            "photo-1.jpg".to_string(),
+        ]
+    );
+    let folders = folder_tree(&store, outcome.scope_id).unwrap();
+    let root_id = folders.iter().find(|folder| folder.parent_id.is_none()).unwrap().id;
+    let group_id = groups_for_folder(&store, root_id).unwrap()[0].group_id;
+    let detail = group_detail(&store, group_id).unwrap();
+    assert!(detail.members.iter().all(|member| member.kind == MemberKind::Name));
 }

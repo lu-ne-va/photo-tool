@@ -302,6 +302,7 @@ impl Store {
     /// Stores this scan's groups for the canonical root.
     /// A finished scan replaces that scope's groups. A stopped scan stores the
     /// partial groups assembled from the files hashed so far.
+    /// Resolved flags from the previous scan are cleared.
     pub(crate) fn write_scan(
         &self,
         root: &Path,
@@ -354,6 +355,12 @@ impl Store {
         self.conn
             .execute(
                 "DELETE FROM duplicate_group WHERE scope_id = ?1",
+                params![scope_id],
+            )
+            .map_err(sqlite_error)?;
+        self.conn
+            .execute(
+                "UPDATE folder SET resolved = 0 WHERE scope_id = ?1",
                 params![scope_id],
             )
             .map_err(sqlite_error)?;
@@ -441,6 +448,7 @@ fn kind_text(kind: MemberKind) -> &'static str {
     match kind {
         MemberKind::Exact => "exact",
         MemberKind::Similar => "similar",
+        MemberKind::Name => "name",
     }
 }
 
@@ -448,6 +456,7 @@ fn member_kind(kind: &str) -> Result<MemberKind, StoreError> {
     match kind {
         "exact" => Ok(MemberKind::Exact),
         "similar" => Ok(MemberKind::Similar),
+        "name" => Ok(MemberKind::Name),
         _ => Err(StoreError::Sqlite(format!("unknown member kind {kind}"))),
     }
 }

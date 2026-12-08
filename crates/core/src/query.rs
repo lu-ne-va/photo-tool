@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, OptionalExtension};
 
@@ -41,6 +43,9 @@ pub struct MemberView {
     pub checked: bool,
     pub resolved: bool,
     pub bar: Option<u8>,
+    pub content_created: Option<String>,
+    pub file_created: Option<String>,
+    pub file_modified: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,8 +252,10 @@ pub fn group_detail(store: &Store, group_id: i64) -> Result<GroupDetail, StoreEr
     let views = stored
         .iter()
         .map(|member| {
-            let relative_path = relative_to_root(&root, Path::new(&member.path));
-            let parent = parent_rel(&root, Path::new(&member.path)).unwrap_or_default();
+            let path = Path::new(&member.path);
+            let relative_path = relative_to_root(&root, path);
+            let parent = parent_rel(&root, path).unwrap_or_default();
+            let (file_created, file_modified) = file_times(path);
             MemberView {
                 id: member.id,
                 relative_path,
@@ -258,6 +265,9 @@ pub fn group_detail(store: &Store, group_id: i64) -> Result<GroupDetail, StoreEr
                 checked: member.checked,
                 resolved: resolved.get(&parent).copied().unwrap_or(false),
                 bar: bars.get(&parent).copied(),
+                content_created: content_created(path),
+                file_created,
+                file_modified,
             }
         })
         .collect();
@@ -585,7 +595,112 @@ fn member_kind(kind: &str) -> Result<MemberKind, StoreError> {
     match kind {
         "exact" => Ok(MemberKind::Exact),
         "similar" => Ok(MemberKind::Similar),
+        "name" => Ok(MemberKind::Name),
         _ => Err(StoreError::Sqlite(format!("unknown member kind {kind}"))),
+    }
+}
+
+fn file_times(path: &Path) -> (Option<String>, Option<String>) {
+    let Ok(meta) = path.metadata() else {
+        return (None, None);
+    };
+    (
+        meta.created().ok().and_then(iso_utc),
+        meta.modified().ok().and_then(iso_utc),
+    )
+}
+
+fn iso_utc(time: SystemTime) -> Option<String> {
+    let secs = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(iso_from_secs(secs))
+}
+
+fn iso_from_secs(secs: u64) -> String {
+    let (year, month, day, hour, minute, second) = civil_utc(secs);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn civil_utc(secs: u64) -> (i32, u8, u8, u8, u8, u8) {
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let hour = (tod / 3_600) as u8;
+    let minute = ((tod % 3_600) / 60) as u8;
+    let second = (tod % 60) as u8;
+    let (year, month, day) = civil_from_days(days);
+    (year, month, day, hour, minute, second)
+}
+
+/// Days since 1970-01-01 to a civil date. Algorithm by Howard Hinnant.
+fn civil_from_days(days: i64) -> (i32, u8, u8) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
+    let year = if month <= 2 { year + 1 } else { year };
+    (year as i32, month, day)
+}
+
+fn content_created(path: &Path) -> Option<String> {
+    let output = Command::new("mdls")
+        .args(["-name", "kMDItemContentCreationDate", "-raw"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    parse_mdls_date(&text)
+}
+
+fn parse_mdls_date(raw: &str) -> Option<String> {
+    let raw = raw.trim().trim_matches('\0');
+    if raw.is_empty() || raw == "(null)" {
+        return None;
+    }
+    let mut parts = raw.split_whitespace();
+    let date = parts.next()?;
+    let time = parts.next()?;
+    let offset = parts.next()?;
+    if date.len() != 10 || time.len() != 8 || offset.len() != 5 {
+        return None;
+    }
+    let sign = offset.chars().next()?;
+    if sign != '+' && sign != '-' {
+        return None;
+    }
+    let hours = &offset[1..3];
+    let minutes = &offset[3..5];
+    if !hours.chars().all(|ch| ch.is_ascii_digit()) || !minutes.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("{date}T{time}{sign}{hours}:{minutes}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_mdls_date;
+
+    #[test]
+    fn spotlight_content_created_becomes_an_iso_date() {
+        assert_eq!(
+            parse_mdls_date("2023-11-06 21:19:13 +0000\0"),
+            Some("2023-11-06T21:19:13+00:00".to_string())
+        );
+        assert_eq!(parse_mdls_date("(null)"), None);
+        assert_eq!(parse_mdls_date(""), None);
+    }
+
+    #[test]
+    fn unix_epoch_is_1970_01_01() {
+        assert_eq!(super::iso_from_secs(0), "1970-01-01T00:00:00Z");
+        assert_eq!(super::iso_from_secs(86_400), "1970-01-02T00:00:00Z");
     }
 }
 
