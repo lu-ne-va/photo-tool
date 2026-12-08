@@ -124,10 +124,10 @@ fn tag(nodes: &[FolderNode], name: &str) -> Option<FolderTag> {
 }
 
 #[test]
-fn counters_are_direct_files_and_clear_covers_the_subtree() {
+fn counters_are_groups_in_the_folder_and_clear_covers_the_subtree() {
     let lib = library("counters");
     let nodes = folder_tree(&lib.store, lib.scope_id).unwrap();
-    assert_eq!(count(&nodes, "january"), 2);
+    assert_eq!(count(&nodes, "january"), 1);
     assert_eq!(count(&nodes, "2019"), 0);
     assert_eq!(tag(&nodes, "february"), Some(FolderTag::Clear));
     assert_eq!(tag(&nodes, "2019"), None);

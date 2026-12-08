@@ -358,26 +358,32 @@ fn direct_counts(
     let conn = store.connection();
     let mut stmt = conn
         .prepare(
-            "SELECT m.path
+            "SELECT m.path, g.id
              FROM group_member m
              JOIN duplicate_group g ON g.id = m.group_id
              WHERE g.scope_id = ?1",
         )
         .map_err(sqlite_error)?;
-    let paths = stmt
-        .query_map(params![scope_id], |row| row.get::<_, String>(0))
+    let rows = stmt
+        .query_map(params![scope_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
         .map_err(sqlite_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sqlite_error)?;
-    let mut counts: HashMap<String, u32> = HashMap::new();
-    for path in paths {
+    let mut groups_by_folder: HashMap<String, std::collections::HashSet<i64>> = HashMap::new();
+    for (path, group_id) in rows {
         let Some(parent) = parent_rel(root, Path::new(&path)) else {
             continue;
         };
-        let count = counts.entry(parent).or_insert(0);
-        *count = count.checked_add(1).ok_or_else(|| {
-            StoreError::Sqlite("duplicate file count does not fit in u32".to_string())
+        groups_by_folder.entry(parent).or_default().insert(group_id);
+    }
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    for (folder, groups) in groups_by_folder {
+        let count = u32::try_from(groups.len()).map_err(|_| {
+            StoreError::Sqlite("duplicate group count does not fit in u32".to_string())
         })?;
+        counts.insert(folder, count);
     }
     Ok(counts)
 }

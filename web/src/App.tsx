@@ -21,6 +21,7 @@ type ScanSnapshot = {
   photosCompared: number
   skipped: number
   stopped: boolean
+  finished: boolean
   error?: string
 }
 
@@ -30,6 +31,8 @@ type TrashResult = { trashed: number[]; errors: TrashError[] }
 
 export default function App() {
   const [root, setRoot] = useState("")
+  const [picking, setPicking] = useState(false)
+  const [stopping, setStopping] = useState(false)
   const [scanning, setScanning] = useState(false)
   const [showPanes, setShowPanes] = useState(false)
   const [scopeId, setScopeId] = useState<number | null>(null)
@@ -47,6 +50,7 @@ export default function App() {
   const scopeRef = useRef<number | null>(null)
   const folderSelection = useRef(0)
   const groupSelection = useRef(0)
+  const stopRequested = useRef(false)
 
   useEffect(() => {
     alive.current = true
@@ -70,6 +74,7 @@ export default function App() {
   useEffect(() => {
     if (!scanning || scopeId === null) return
     let active = true
+    let loaded = false
     const tick = async () => {
       const response = await fetch(`/api/scans/${scopeId}`)
       if (!active || !response.ok) return
@@ -81,9 +86,23 @@ export default function App() {
         setFolders([])
         setGroups([])
         setDetail(null)
+        setScanning(false)
         return
       }
       setProgress(snapshot)
+      if (!snapshot.finished || loaded) return
+      loaded = true
+      const foldersResponse = await fetch(`/api/scopes/${scopeId}/folders`)
+      if (!active) return
+      if (!foldersResponse.ok) {
+        setError("Could not load folders")
+        setScanning(false)
+        return
+      }
+      setFolders((await foldersResponse.json()) as Folder[])
+      setShowPanes(true)
+      setScanning(false)
+      setStopping(false)
     }
     void tick()
     const timer = setInterval(() => {
@@ -94,6 +113,28 @@ export default function App() {
       clearInterval(timer)
     }
   }, [scanning, scopeId])
+
+  async function chooseFolder() {
+    setPicking(true)
+    setError(null)
+    try {
+      const response = await fetch("/api/pick-folder", { method: "POST" })
+      if (!alive.current) return
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as { message?: string } | null
+        setError(body?.message ?? "Could not open the folder dialog")
+        return
+      }
+      const body = (await response.json()) as { path: string | null }
+      if (!alive.current || !body.path) return
+      setRoot(body.path)
+      await beginScan(body.path)
+    } catch {
+      if (alive.current) setError("Could not open the folder dialog")
+    } finally {
+      if (alive.current) setPicking(false)
+    }
+  }
 
   async function beginScan(rootPath: string) {
     folderSelection.current += 1
@@ -107,6 +148,16 @@ export default function App() {
     setSelectedFolderId(null)
     setSelectedGroupId(null)
     setPreviewMemberId(null)
+    stopRequested.current = false
+    setStopping(false)
+    setProgress({
+      filesSeen: 0,
+      filesHashed: 0,
+      photosCompared: 0,
+      skipped: 0,
+      stopped: false,
+      finished: false,
+    })
     try {
       const response = await fetch("/api/scans", {
         method: "POST",
@@ -117,47 +168,29 @@ export default function App() {
       if (!response.ok) {
         const body = (await response.json().catch(() => null)) as { message?: string } | null
         setError(body?.message ?? "Could not start the scan")
+        setScanning(false)
         return
       }
       const created = (await response.json()) as { scopeId: number }
       if (!alive.current) return
       scopeRef.current = created.scopeId
       setScopeId(created.scopeId)
-      const foldersResponse = await fetch(`/api/scopes/${created.scopeId}/folders`)
-      if (!alive.current) return
-      if (!foldersResponse.ok) {
-        setError("Could not load folders")
-        return
+      if (stopRequested.current) {
+        await fetch(`/api/scans/${created.scopeId}/stop`, { method: "POST" })
       }
-      const nextFolders = (await foldersResponse.json()) as Folder[]
-      const progressResponse = await fetch(`/api/scans/${created.scopeId}`)
-      if (!alive.current) return
-      if (progressResponse.ok) {
-        const snapshot = (await progressResponse.json()) as ScanSnapshot
-        if (!alive.current) return
-        if (snapshot.error) {
-          setError(snapshot.error)
-          setShowPanes(false)
-          setFolders([])
-          setGroups([])
-          setDetail(null)
-          return
-        }
-        setProgress(snapshot)
-      }
-      setFolders(nextFolders)
-      setShowPanes(true)
     } catch {
-      if (alive.current) setError("Could not start the scan")
-    } finally {
-      if (alive.current) setScanning(false)
+      if (alive.current) {
+        setError("Could not start the scan")
+        setScanning(false)
+      }
     }
   }
 
   async function stopScan() {
+    stopRequested.current = true
+    setStopping(true)
     const id = scopeRef.current
-    if (id === null) return
-    await fetch(`/api/scans/${id}/stop`, { method: "POST" })
+    await fetch(id === null ? "/api/scans/stop" : `/api/scans/${id}/stop`, { method: "POST" })
   }
 
   async function selectFolder(id: number) {
@@ -279,37 +312,40 @@ export default function App() {
 
   return (
     <main className="flex min-h-screen flex-col gap-4 p-4">
-      <form
-        className="flex flex-wrap items-end gap-3"
-        onSubmit={(event) => {
-          event.preventDefault()
-          void beginScan(root)
-        }}
-      >
-        <label className="flex min-w-72 flex-1 flex-col gap-1 text-sm">
-          Folder
-          <input
-            className="rounded-md border bg-background px-2 py-1"
-            value={root}
-            onChange={(event) => setRoot(event.target.value)}
-            required
-          />
-        </label>
+      <div className="flex flex-wrap items-center gap-3">
         <button
-          type="submit"
+          type="button"
           className="rounded-md border px-3 py-1 text-sm"
-          disabled={scanning || root.trim() === ""}
+          disabled={scanning || picking}
+          onClick={() => {
+            void chooseFolder()
+          }}
+        >
+          {picking ? "Choosing…" : "Choose folder"}
+        </button>
+        <p className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
+          {root || "No folder selected"}
+        </p>
+        <button
+          type="button"
+          className="rounded-md border px-3 py-1 text-sm"
+          disabled={scanning || picking || root.trim() === ""}
+          onClick={() => {
+            void beginScan(root)
+          }}
         >
           Scan
         </button>
-      </form>
+      </div>
       {error && <p role="alert">{error}</p>}
       {(scanning || progress) && (
         <ScanProgress
+          active={scanning}
           filesSeen={progress?.filesSeen ?? 0}
           filesHashed={progress?.filesHashed ?? 0}
           photosCompared={progress?.photosCompared ?? 0}
           skipped={progress?.skipped ?? 0}
+          stopping={stopping}
           onStop={() => {
             void stopScan()
           }}

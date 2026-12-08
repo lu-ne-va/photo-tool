@@ -15,9 +15,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use photo_core::{
-    app_support_dir, folder_tree, group_detail, groups_for_folder, move_to_trash, open_store,
-    run_scan, FolderNode, FolderTag, MemberKind, MemberView, Progress, ScanError, Store,
-    StoreError, WalkError,
+    app_support_dir, ensure_thumbnail, folder_tree, group_detail, groups_for_folder, move_to_trash,
+    open_store, run_scan, FolderNode, FolderTag, MemberKind, MemberView, Progress, ScanError,
+    Store, StoreError, WalkError,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
@@ -196,7 +196,9 @@ fn open_browser(addr: SocketAddr) {
 fn router(app: App) -> Router {
     Router::new()
         .route("/api/settings", get(settings))
+        .route("/api/pick-folder", post(pick_folder))
         .route("/api/scans", post(create_scan))
+        .route("/api/scans/stop", post(stop_running_scans))
         .route("/api/scans/:scope_id", get(scan_progress))
         .route("/api/scans/:scope_id/stop", post(stop_scan))
         .route("/api/scopes/:scope_id/folders", get(folders))
@@ -209,6 +211,35 @@ fn router(app: App) -> Router {
         .route("/api/members/:member_id/preview", get(preview))
         .fallback(frontend)
         .with_state(app)
+}
+
+async fn pick_folder() -> Result<Json<Value>, ApiError> {
+    let output = blocking(|| {
+        Command::new("osascript")
+            .arg("-e")
+            .arg("tell application \"System Events\" to activate\nPOSIX path of (choose folder with prompt \"Choose a photo folder\")")
+            .output()
+            .map_err(|err| ApiError::bad_request(format!("could not open the folder dialog: {err}")))
+    })
+    .await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("User canceled") || stderr.contains("-128") {
+            return Ok(Json(json!({ "path": null })));
+        }
+        return Err(ApiError::bad_request(format!(
+            "folder dialog failed: {}",
+            stderr.trim()
+        )));
+    }
+    let path = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    if path.is_empty() {
+        return Ok(Json(json!({ "path": null })));
+    }
+    Ok(Json(json!({ "path": path })))
 }
 
 async fn settings(State(app): State<App>) -> Result<Json<Value>, ApiError> {
@@ -251,24 +282,29 @@ async fn create_scan(
         .expect("scan lock")
         .insert(scope_id, Arc::clone(&run));
 
-    let store = Arc::clone(&app.store);
+    let database = app.database.clone();
     let scan_root = canonical;
     std::thread::Builder::new()
         .name(format!("scan-{scope_id}"))
-        .spawn(move || run_scan_thread(store, scan_root, run))
+        .spawn(move || run_scan_thread(database, scan_root, run))
         .map_err(|err| ApiError::internal(err.to_string()))?;
 
     Ok(Json(json!({ "scopeId": scope_id })))
 }
 
-fn run_scan_thread(store: Arc<Mutex<Store>>, root: PathBuf, run: Arc<ScanRun>) {
-    let progress = Arc::clone(&run);
-    let outcome = {
-        let guard = store.lock().expect("store lock");
-        run_scan(&guard, &root, &run.stop, move |update| {
-            *progress.progress.lock().expect("progress lock") = update;
-        })
+fn run_scan_thread(database: PathBuf, root: PathBuf, run: Arc<ScanRun>) {
+    let store = match open_store(&database) {
+        Ok(store) => store,
+        Err(err) => {
+            *run.error.lock().expect("scan error") = Some(store_error_message(&err));
+            run.finished.store(true, Ordering::SeqCst);
+            return;
+        }
     };
+    let progress = Arc::clone(&run);
+    let outcome = run_scan(&store, &root, &run.stop, move |update| {
+        *progress.progress.lock().expect("progress lock") = update;
+    });
     match outcome {
         Ok(outcome) => run.stopped.store(outcome.stopped, Ordering::SeqCst),
         Err(err) => {
@@ -291,7 +327,7 @@ async fn scan_progress(
         }
         if !run.finished.load(Ordering::SeqCst) {
             let progress = *run.progress.lock().expect("progress lock");
-            return Ok(Json(progress_json(progress, false)));
+            return Ok(Json(progress_json(progress, false, false)));
         }
     }
     let store = Arc::clone(&app.store);
@@ -303,7 +339,15 @@ async fn scan_progress(
         Ok((progress, stopped))
     })
     .await?;
-    Ok(Json(progress_json(progress, stopped)))
+    Ok(Json(progress_json(progress, stopped, true)))
+}
+
+async fn stop_running_scans(State(app): State<App>) -> StatusCode {
+    let runs = app.scans.lock().expect("scan lock");
+    for run in runs.values() {
+        run.stop.store(true, Ordering::SeqCst);
+    }
+    StatusCode::NO_CONTENT
 }
 
 async fn stop_scan(
@@ -428,10 +472,15 @@ async fn thumb(
 ) -> Result<Response, ApiError> {
     let database = app.database.clone();
     let store = Arc::clone(&app.store);
-    let bytes = blocking(move || {
+    let (path, scope_id) = blocking(move || {
         let _guard = store.lock().expect("store lock");
-        let (_path, scope_id) = member_location(&database, member_id)?;
-        let thumb = thumbnail_file(&database, scope_id, member_id);
+        member_location(&database, member_id)
+    })
+    .await?;
+    let database = app.database.clone();
+    let bytes = blocking(move || {
+        let thumb = ensure_thumbnail(&database, scope_id, member_id, &path)
+            .map_err(|err| ApiError::not_found(scan_error_message(&err)))?;
         read_file(&thumb)
     })
     .await?;
@@ -659,18 +708,19 @@ fn bytes_response(bytes: Vec<u8>, content_type: &'static str) -> Response {
         .into_response()
 }
 
-fn progress_json(progress: Progress, stopped: bool) -> Value {
+fn progress_json(progress: Progress, stopped: bool, finished: bool) -> Value {
     json!({
         "filesSeen": progress.files_seen,
         "filesHashed": progress.files_hashed,
         "photosCompared": progress.photos_compared,
         "skipped": progress.skipped,
         "stopped": stopped,
+        "finished": finished,
     })
 }
 
 fn progress_with_error(progress: Progress, message: String) -> Value {
-    let mut body = progress_json(progress, false);
+    let mut body = progress_json(progress, false, true);
     body["error"] = json!(message);
     body
 }

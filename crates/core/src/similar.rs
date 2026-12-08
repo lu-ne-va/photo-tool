@@ -13,24 +13,39 @@ pub enum SimilarError {
 }
 
 pub fn similarity_percent(candidate: &Path, reference: &Path) -> Result<u8, SimilarError> {
-    let candidate = decoded_image(candidate)?;
-    let reference = decoded_image(reference)?;
-    Ok(best_percent(&candidate, &reference))
+    let candidate = photo_print(candidate)?;
+    let reference = photo_print(reference)?;
+    Ok(print_percent(&candidate, &reference))
+}
+
+/// One decode of a photo, reused for every comparison.
+pub struct PhotoPrint {
+    pixels: u64,
+    orientations: [u64; 5],
+    tiles: Vec<u64>,
+    oriented_tiles: Vec<u64>,
+}
+
+pub fn photo_print(path: &Path) -> Result<PhotoPrint, SimilarError> {
+    let img = decoded_image(path)?;
+    Ok(PhotoPrint {
+        pixels: pixel_count(&img),
+        orientations: orientation_hashes(&img),
+        tiles: tile_hashes(&img),
+        oriented_tiles: tiles_across_orientations(&img),
+    })
+}
+
+pub fn print_percent(candidate: &PhotoPrint, reference: &PhotoPrint) -> u8 {
+    if candidate.pixels > reference.pixels {
+        best_match(&candidate.oriented_tiles, &[reference.orientations[0]])
+    } else {
+        best_match(&candidate.orientations, &reference.tiles)
+    }
 }
 
 pub(crate) fn decoded_image(path: &Path) -> Result<DynamicImage, SimilarError> {
     decode(path)
-}
-
-fn best_percent(candidate: &DynamicImage, reference: &DynamicImage) -> u8 {
-    if pixel_count(candidate) > pixel_count(reference) {
-        let tiles = tiles_across_orientations(candidate);
-        let reference_hash = [average_hash(reference)];
-        return best_match(&tiles, &reference_hash);
-    }
-    let left = orientation_hashes(candidate);
-    let right = tile_hashes(reference);
-    best_match(&left, &right)
 }
 
 fn pixel_count(img: &DynamicImage) -> u64 {

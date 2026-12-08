@@ -155,6 +155,11 @@ fn wait_for_copies(addr: SocketAddr, scope_id: i64) -> (i64, Value) {
         if start.elapsed() > Duration::from_secs(60) {
             panic!("timed out waiting for the duplicate group");
         }
+        let progress = get_json(addr, &format!("/api/scans/{scope_id}"));
+        if progress["finished"] != json!(true) {
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
         let folders = get_json(addr, &format!("/api/scopes/{scope_id}/folders"));
         if folders
             .as_array()
@@ -224,7 +229,7 @@ fn server_binds_loopback_and_trashes_only_checked_members() {
     let copies = folder_named(&folders, "copies");
     assert_eq!(empty["tag"], json!("clear"));
     assert!(copies["tag"].is_null());
-    assert_eq!(copies["directDuplicateFiles"], json!(2));
+    assert_eq!(copies["directDuplicateFiles"], json!(1));
     assert!(copies.get("parentId").is_some());
 
     let empty_id = empty["id"].as_i64().unwrap();

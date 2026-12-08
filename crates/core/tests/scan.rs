@@ -385,6 +385,34 @@ fn jpeg_thumbnails(database: &Path, scope_id: i64) -> Vec<PathBuf> {
 }
 
 #[test]
+fn stopped_scan_still_writes_photo_thumbnails() {
+    let dir = TempDir::new("stop-thumb");
+    let root = dir.path("root");
+    fs::create_dir_all(&root).unwrap();
+    let image = photo();
+    save_jpeg(&image, &root.join("a-one.jpg"), 90);
+    save_jpeg(&image, &root.join("a-two.jpg"), 90);
+    fs::write(root.join("later.bin"), vec![7u8; 2_000_000]).unwrap();
+
+    let db = dir.path("cache.sqlite");
+    let store = open_store(&db).unwrap();
+    let stop = AtomicBool::new(false);
+    let outcome = run_scan(&store, &root, &stop, |progress| {
+        if progress.files_hashed >= 2 {
+            stop.store(true, Ordering::SeqCst);
+        }
+    })
+    .unwrap();
+    assert!(outcome.stopped);
+    let thumbs = jpeg_thumbnails(&db, outcome.scope_id);
+    assert!(
+        !thumbs.is_empty(),
+        "stopped scan left photo thumbnails missing"
+    );
+    assert!(image::open(&thumbs[0]).is_ok());
+}
+
+#[test]
 fn stop_keeps_the_pair_already_hashed_and_leaves_every_file_on_disk() {
     let dir = TempDir::new("stop");
     let root = dir.path("root");

@@ -13,7 +13,7 @@ pub use query::{
     folder_tree, group_detail, groups_for_folder, FolderGroupRef, FolderNode, FolderTag,
     GroupDetail, MemberView,
 };
-pub use scan::{run_scan, Progress, ScanError, ScanOutcome};
+pub use scan::{ensure_thumbnail, run_scan, Progress, ScanError, ScanOutcome};
 pub use similar::{similarity_percent, SimilarError, JOIN_PERCENT};
 pub use store::{app_support_dir, open_store, Store, StoreError};
 pub use trash::{move_to_trash, TrashOutcome};

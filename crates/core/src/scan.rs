@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::assemble_groups;
 use crate::group::ScoredPhoto;
 use crate::hash::{content_hash, prefix_hash, ContentHash, ExactGroup, HashError};
-use crate::similar::{decoded_image, similarity_percent};
+use crate::similar::{decoded_image, photo_print, print_percent, PhotoPrint};
 use crate::store::{Store, StoreError};
 use crate::walk::{list_files_with_skips, FileEntry, WalkError};
 
@@ -56,19 +56,33 @@ pub fn run_scan(
     on_progress(progress);
     let exact = exact_groups_from_hashes(&readable);
     let photos = scored_photos(&readable);
-    let compared = AtomicU64::new(0);
-    let groups = assemble_groups(
-        exact,
-        &photos,
-        |candidate, reference| match similarity_percent(candidate, reference) {
-            Ok(percent) => {
-                compared.fetch_add(1, Ordering::Relaxed);
-                Some(percent)
-            }
-            Err(_) => None,
-        },
-    );
-    progress.photos_compared = compared.load(Ordering::Relaxed);
+    let mut prints: HashMap<PathBuf, PhotoPrint> = HashMap::new();
+    for photo in &photos {
+        if stop.load(Ordering::SeqCst) {
+            stopped = true;
+            break;
+        }
+        if let Ok(print) = photo_print(&photo.path) {
+            prints.insert(photo.path.clone(), print);
+        }
+        progress.photos_compared += 1;
+        on_progress(progress);
+    }
+    let photos_for_groups: Vec<_> = if stopped {
+        photos
+            .iter()
+            .filter(|photo| prints.contains_key(&photo.path))
+            .cloned()
+            .collect()
+    } else {
+        photos
+    };
+    let groups = assemble_groups(exact, &photos_for_groups, |candidate, reference| {
+        match (prints.get(candidate), prints.get(reference)) {
+            (Some(left), Some(right)) => Some(print_percent(left, right)),
+            _ => None,
+        }
+    });
 
     let (scope_id, members) = store.write_scan(&root, &groups, progress, stopped)?;
     write_thumbnails(store, scope_id, &members)?;
@@ -316,6 +330,43 @@ fn write_thumbnails(
             })?;
     }
     Ok(())
+}
+
+pub fn ensure_thumbnail(
+    database: &Path,
+    scope_id: i64,
+    member_id: i64,
+    source: &Path,
+) -> Result<PathBuf, ScanError> {
+    let dest = thumbnail_dir(database, scope_id).join(format!("{member_id}.jpg"));
+    if dest.is_file() {
+        return Ok(dest);
+    }
+    if !is_photo(source) {
+        return Err(ScanError::Io {
+            path: source.to_path_buf(),
+            message: "not a photo".to_string(),
+        });
+    }
+    let image = decoded_image(source).map_err(|err| match err {
+        crate::similar::SimilarError::Decode { path, message } => ScanError::Io { path, message },
+    })?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| ScanError::Io {
+                path: parent.to_path_buf(),
+                message: err.to_string(),
+            })?;
+        }
+    }
+    image
+        .thumbnail(320, 320)
+        .save(&dest)
+        .map_err(|err| ScanError::Io {
+            path: dest.clone(),
+            message: err.to_string(),
+        })?;
+    Ok(dest)
 }
 
 fn thumbnail_dir(database: &Path, scope_id: i64) -> PathBuf {
