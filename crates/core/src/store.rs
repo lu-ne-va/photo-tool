@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::ContentHash;
+use crate::scan::Progress;
+use crate::{ContentHash, Group, Member, MemberKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
@@ -13,6 +14,7 @@ pub enum StoreError {
 
 pub struct Store {
     conn: Connection,
+    path: PathBuf,
 }
 
 pub fn app_support_dir() -> PathBuf {
@@ -44,11 +46,39 @@ pub fn open_store(path: &Path) -> Result<Store, StoreError> {
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT
+        );
+        CREATE TABLE IF NOT EXISTS scope (
+            id INTEGER PRIMARY KEY,
+            root TEXT NOT NULL UNIQUE,
+            stopped INTEGER NOT NULL DEFAULT 0,
+            files_seen INTEGER NOT NULL DEFAULT 0,
+            files_hashed INTEGER NOT NULL DEFAULT 0,
+            photos_compared INTEGER NOT NULL DEFAULT 0,
+            skipped INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS duplicate_group (
+            id INTEGER PRIMARY KEY,
+            scope_id INTEGER NOT NULL,
+            largest_path TEXT NOT NULL,
+            reclaimable_bytes INTEGER NOT NULL,
+            position INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS group_member (
+            id INTEGER PRIMARY KEY,
+            group_id INTEGER NOT NULL,
+            path TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            percent INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            position INTEGER NOT NULL
         );",
     )
     .map_err(sqlite_error)?;
 
-    Ok(Store { conn })
+    Ok(Store {
+        conn,
+        path: path.to_path_buf(),
+    })
 }
 
 impl Store {
@@ -111,10 +141,270 @@ impl Store {
             .flatten()
             .map(PathBuf::from)
     }
+
+    pub fn scope_id(&self, root: &Path) -> Result<i64, StoreError> {
+        let root = canonical_root(root)?;
+        if let Some(id) = self.lookup_scope(&root)? {
+            return Ok(id);
+        }
+        self.conn
+            .execute(
+                "INSERT INTO scope (root) VALUES (?1)",
+                params![path_text(&root)],
+            )
+            .map_err(sqlite_error)?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn groups(&self, scope_id: i64) -> Result<Vec<Group>, StoreError> {
+        let mut group_stmt = self
+            .conn
+            .prepare(
+                "SELECT id, largest_path, reclaimable_bytes
+                 FROM duplicate_group
+                 WHERE scope_id = ?1
+                 ORDER BY position ASC",
+            )
+            .map_err(sqlite_error)?;
+        let group_rows = group_stmt
+            .query_map(params![scope_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(sqlite_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_error)?;
+
+        let mut groups = Vec::with_capacity(group_rows.len());
+        for (group_id, largest_path, reclaimable_bytes) in group_rows {
+            let mut member_stmt = self
+                .conn
+                .prepare(
+                    "SELECT path, size, percent, kind
+                     FROM group_member
+                     WHERE group_id = ?1
+                     ORDER BY position ASC",
+                )
+                .map_err(sqlite_error)?;
+            let members = member_stmt
+                .query_map(params![group_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(sqlite_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(sqlite_error)?;
+            let mut decoded = Vec::with_capacity(members.len());
+            for (path, size, percent, kind) in members {
+                decoded.push(Member {
+                    path: PathBuf::from(path),
+                    size: u64_from_sql(size)?,
+                    percent: u8::try_from(percent).map_err(|_| {
+                        StoreError::Sqlite("member percent is out of range".to_string())
+                    })?,
+                    kind: member_kind(&kind)?,
+                });
+            }
+            groups.push(Group {
+                largest_path: PathBuf::from(largest_path),
+                members: decoded,
+                reclaimable_bytes: u64_from_sql(reclaimable_bytes)?,
+            });
+        }
+        Ok(groups)
+    }
+
+    pub fn progress(&self, scope_id: i64) -> Result<Progress, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT files_seen, files_hashed, photos_compared, skipped
+                 FROM scope WHERE id = ?1",
+                params![scope_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sqlite_error)?;
+        let Some((files_seen, files_hashed, photos_compared, skipped)) = row else {
+            return Err(StoreError::Sqlite(format!("unknown scope {scope_id}")));
+        };
+        Ok(Progress {
+            files_seen: u64_from_sql(files_seen)?,
+            files_hashed: u64_from_sql(files_hashed)?,
+            photos_compared: u64_from_sql(photos_compared)?,
+            skipped: u64_from_sql(skipped)?,
+        })
+    }
+
+    pub(crate) fn database_path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Stores this scan's groups for the canonical root.
+    /// A finished scan replaces that scope's groups. A stopped scan stores the
+    /// partial groups assembled from the files hashed so far.
+    pub(crate) fn write_scan(
+        &self,
+        root: &Path,
+        groups: &[Group],
+        progress: Progress,
+        stopped: bool,
+    ) -> Result<(i64, Vec<(i64, PathBuf)>), StoreError> {
+        let scope_id = self.scope_id(root)?;
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(sqlite_error)?;
+        let written = self.replace_scope_groups(scope_id, groups, progress, stopped);
+        match written {
+            Ok(members) => {
+                self.conn.execute_batch("COMMIT").map_err(sqlite_error)?;
+                Ok((scope_id, members))
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    fn lookup_scope(&self, root: &Path) -> Result<Option<i64>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id FROM scope WHERE root = ?1",
+                params![path_text(root)],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_error)
+    }
+
+    fn replace_scope_groups(
+        &self,
+        scope_id: i64,
+        groups: &[Group],
+        progress: Progress,
+        stopped: bool,
+    ) -> Result<Vec<(i64, PathBuf)>, StoreError> {
+        self.conn
+            .execute(
+                "DELETE FROM group_member
+                 WHERE group_id IN (SELECT id FROM duplicate_group WHERE scope_id = ?1)",
+                params![scope_id],
+            )
+            .map_err(sqlite_error)?;
+        self.conn
+            .execute(
+                "DELETE FROM duplicate_group WHERE scope_id = ?1",
+                params![scope_id],
+            )
+            .map_err(sqlite_error)?;
+        self.conn
+            .execute(
+                "UPDATE scope
+                 SET stopped = ?1, files_seen = ?2, files_hashed = ?3,
+                     photos_compared = ?4, skipped = ?5
+                 WHERE id = ?6",
+                params![
+                    i64::from(stopped),
+                    sql_u64(progress.files_seen)?,
+                    sql_u64(progress.files_hashed)?,
+                    sql_u64(progress.photos_compared)?,
+                    sql_u64(progress.skipped)?,
+                    scope_id,
+                ],
+            )
+            .map_err(sqlite_error)?;
+
+        let mut members = Vec::new();
+        for (position, group) in groups.iter().enumerate() {
+            self.conn
+                .execute(
+                    "INSERT INTO duplicate_group
+                        (scope_id, largest_path, reclaimable_bytes, position)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        scope_id,
+                        path_text(&group.largest_path),
+                        sql_u64(group.reclaimable_bytes)?,
+                        i64::try_from(position).map_err(|_| {
+                            StoreError::Sqlite("group position is out of range".to_string())
+                        })?,
+                    ],
+                )
+                .map_err(sqlite_error)?;
+            let group_id = self.conn.last_insert_rowid();
+            for (member_position, member) in group.members.iter().enumerate() {
+                self.conn
+                    .execute(
+                        "INSERT INTO group_member
+                            (group_id, path, size, percent, kind, position)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            group_id,
+                            path_text(&member.path),
+                            sql_u64(member.size)?,
+                            i64::from(member.percent),
+                            kind_text(member.kind),
+                            i64::try_from(member_position).map_err(|_| {
+                                StoreError::Sqlite("member position is out of range".to_string())
+                            })?,
+                        ],
+                    )
+                    .map_err(sqlite_error)?;
+                members.push((self.conn.last_insert_rowid(), member.path.clone()));
+            }
+        }
+        Ok(members)
+    }
 }
 
 fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+fn canonical_root(root: &Path) -> Result<PathBuf, StoreError> {
+    fs::canonicalize(root).map_err(|err| StoreError::Io {
+        path: root.to_path_buf(),
+        message: err.to_string(),
+    })
+}
+
+fn sql_u64(value: u64) -> Result<i64, StoreError> {
+    i64::try_from(value)
+        .map_err(|_| StoreError::Sqlite("value does not fit in a sqlite integer".to_string()))
+}
+
+fn u64_from_sql(value: i64) -> Result<u64, StoreError> {
+    u64::try_from(value).map_err(|_| StoreError::Sqlite("stored integer is negative".to_string()))
+}
+
+fn kind_text(kind: MemberKind) -> &'static str {
+    match kind {
+        MemberKind::Exact => "exact",
+        MemberKind::Similar => "similar",
+    }
+}
+
+fn member_kind(kind: &str) -> Result<MemberKind, StoreError> {
+    match kind {
+        "exact" => Ok(MemberKind::Exact),
+        "similar" => Ok(MemberKind::Similar),
+        _ => Err(StoreError::Sqlite(format!("unknown member kind {kind}"))),
+    }
 }
 
 fn sqlite_error(err: rusqlite::Error) -> StoreError {
