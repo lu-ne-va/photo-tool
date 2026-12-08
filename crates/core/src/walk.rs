@@ -26,6 +26,13 @@ pub fn list_files(root: &Path) -> Result<Vec<FileEntry>, WalkError> {
 }
 
 pub(crate) fn list_files_with_skips(root: &Path) -> Result<ListedFiles, WalkError> {
+    list_files_with_skips_progress(root, &mut |_| {})
+}
+
+pub(crate) fn list_files_with_skips_progress(
+    root: &Path,
+    on_file: &mut dyn FnMut(u64),
+) -> Result<ListedFiles, WalkError> {
     let meta = match fs::symlink_metadata(root) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -40,7 +47,7 @@ pub(crate) fn list_files_with_skips(root: &Path) -> Result<ListedFiles, WalkErro
     let root = absolute_root(root)?;
     let mut files = Vec::new();
     let mut skipped = 0;
-    walk_dir(&root, &mut files, &mut skipped);
+    walk_dir(&root, &mut files, &mut skipped, on_file);
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(ListedFiles { files, skipped })
 }
@@ -53,7 +60,12 @@ fn absolute_root(root: &Path) -> Result<PathBuf, WalkError> {
     Ok(cwd.join(root))
 }
 
-fn walk_dir(dir: &Path, files: &mut Vec<FileEntry>, skipped: &mut u64) {
+fn walk_dir(
+    dir: &Path,
+    files: &mut Vec<FileEntry>,
+    skipped: &mut u64,
+    on_file: &mut dyn FnMut(u64),
+) {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) => {
@@ -81,7 +93,7 @@ fn walk_dir(dir: &Path, files: &mut Vec<FileEntry>, skipped: &mut u64) {
             continue;
         }
         if file_type.is_dir() {
-            walk_dir(&path, files, skipped);
+            walk_dir(&path, files, skipped, on_file);
             continue;
         }
         if !file_type.is_file() || is_apple_clutter(&path) {
@@ -98,7 +110,10 @@ fn walk_dir(dir: &Path, files: &mut Vec<FileEntry>, skipped: &mut u64) {
             continue;
         }
         match entry_from_metadata(&path, &meta) {
-            Ok(file) => files.push(file),
+            Ok(file) => {
+                files.push(file);
+                on_file(files.len() as u64);
+            }
             Err(_) => *skipped += 1,
         }
     }

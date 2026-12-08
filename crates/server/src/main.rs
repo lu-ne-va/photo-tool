@@ -741,6 +741,9 @@ fn progress_json(
         "photosCompared": progress.photos_compared,
         "photosMatched": progress.photos_matched,
         "skipped": progress.skipped,
+        "stage": progress.stage.as_str(),
+        "stageDone": progress.stage_done,
+        "stageTotal": progress.stage_total,
         "stopped": stopped,
         "finished": finished,
     });

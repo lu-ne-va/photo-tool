@@ -2,11 +2,25 @@ import { Loader2Icon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 
+const stages = [
+  ["listing", "Listing files"],
+  ["reading", "Reading files"],
+  ["hashing", "Hashing files"],
+  ["naming", "Comparing names"],
+  ["embedding", "Embedding photos"],
+  ["matching", "Matching lookalikes"],
+  ["saving", "Saving results"],
+  ["thumbnails", "Thumbnails"],
+] as const
+
+type StageId = (typeof stages)[number][0]
+
 type ScanProgressProps = {
   active: boolean
-  filesSeen: number
-  filesHashed: number
-  photosCompared: number
+  finished: boolean
+  stage: string
+  stageDone: number
+  stageTotal: number
   skipped: number
   stopping: boolean
   onStop: () => void
@@ -14,28 +28,47 @@ type ScanProgressProps = {
 
 export function ScanProgress({
   active,
-  filesSeen,
-  filesHashed,
-  photosCompared,
+  finished,
+  stage,
+  stageDone,
+  stageTotal,
   skipped,
   stopping,
   onStop,
 }: ScanProgressProps) {
-  const value = filesSeen === 0 ? 0 : Math.min(100, Math.round((filesHashed / filesSeen) * 100))
-  const status = stopping ? "Stopping scan…" : "Scan in progress"
+  const current = stages.findIndex(([id]) => id === stage)
+  const currentIndex = current === -1 ? 0 : current
+  const fraction = stageTotal > 0 ? Math.min(100, Math.round((stageDone / stageTotal) * 100)) : 0
+  const value = finished ? 100 : stageTotal === 0 ? null : fraction
+  const counter = stageTotal > 0 ? `${stageDone} of ${stageTotal}` : `${stageDone} files`
+  const status = stopping ? "Stopping scan…" : finished ? "Scan finished" : "Scan in progress"
   return (
     <section aria-label="Scan progress" className="flex flex-col gap-2">
-      {active && (
+      {(active || finished) && (
         <p className="flex items-center gap-2 text-sm font-medium" role="status">
-          <Loader2Icon className="size-4 animate-spin" aria-hidden="true" />
+          {active && <Loader2Icon className="size-4 animate-spin" aria-hidden="true" />}
           {status}
         </p>
       )}
-      <Progress value={active && filesSeen === 0 ? null : value} aria-label="Files hashed" />
-      <p>{filesSeen} files seen</p>
-      <p>{filesHashed} files hashed</p>
-      <p>{photosCompared} photos compared</p>
-      <p>{skipped} skipped</p>
+      <Progress value={value} aria-label="Scan stage" />
+      <ol className="m-0 flex list-none flex-col gap-1 p-0 text-sm">
+        {stages.map(([id, label], index) => {
+          const state =
+            finished || index < currentIndex ? "done" : index === currentIndex ? "current" : "waiting"
+          return (
+            <li
+              key={id}
+              className={state === "waiting" ? "text-muted-foreground" : undefined}
+              aria-current={state === "current" && !finished ? "step" : undefined}
+            >
+              {label}
+              {state === "current" && !finished ? ` · ${counter}` : ""}
+              {state === "done" ? " · Done" : ""}
+            </li>
+          )
+        })}
+      </ol>
+      {skipped > 0 && <p>{skipped} skipped</p>}
       {active && (
         <Button type="button" variant="outline" className="self-start" onClick={onStop} disabled={stopping}>
           {stopping ? "Stopping…" : "Stop"}
@@ -44,3 +77,5 @@ export function ScanProgress({
     </section>
   )
 }
+
+export type { StageId }

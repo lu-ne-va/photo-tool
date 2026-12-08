@@ -41,12 +41,36 @@ fn insert_scan(
 ) -> i64 {
     let conn = rusqlite::Connection::open(db_path).unwrap();
     conn.execute(
-        "INSERT INTO scan (root, folder_name, finished_at_ms, stopped)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![root, folder_name, finished_at_ms, i64::from(stopped)],
+        "INSERT INTO scan (root, folder_name, finished_at_ms, stopped, complete)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            root,
+            folder_name,
+            finished_at_ms,
+            i64::from(stopped),
+            i64::from(!stopped),
+        ],
     )
     .unwrap();
     conn.last_insert_rowid()
+}
+
+#[test]
+fn list_saved_scans_excludes_incomplete_scans() {
+    let db = TempDb::new();
+    let store = open_store(&db.path()).unwrap();
+    let conn = rusqlite::Connection::open(&db.path()).unwrap();
+    conn.execute(
+        "INSERT INTO scan (root, folder_name, finished_at_ms, stopped, complete)
+         VALUES ('/vol/done', 'done', 2000, 0, 1),
+                ('/vol/partial', 'partial', 3000, 0, 0),
+                ('/vol/stopped', 'stopped', 4000, 1, 0)",
+        [],
+    )
+    .unwrap();
+    let scans = list_saved_scans(&store).unwrap();
+    assert_eq!(scans.len(), 1);
+    assert_eq!(scans[0].folder_name, "done");
 }
 
 #[test]

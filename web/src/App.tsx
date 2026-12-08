@@ -20,7 +20,11 @@ type ScanSnapshot = {
   filesSeen: number
   filesHashed: number
   photosCompared: number
+  photosMatched?: number
   skipped: number
+  stage?: string
+  stageDone?: number
+  stageTotal?: number
   stopped: boolean
   finished: boolean
   scanId?: number
@@ -127,7 +131,9 @@ export default function App() {
           return
         }
         setShowPanes(true)
-        void refreshScans()
+        if (!snapshot.stopped) {
+          void refreshScans()
+        }
       }
       setScanning(false)
       setStopping(false)
@@ -184,6 +190,9 @@ export default function App() {
       filesHashed: 0,
       photosCompared: 0,
       skipped: 0,
+      stage: "listing",
+      stageDone: 0,
+      stageTotal: 0,
       stopped: false,
       finished: false,
     })
@@ -452,9 +461,10 @@ export default function App() {
       {(scanning || progress) && (
         <ScanProgress
           active={scanning}
-          filesSeen={progress?.filesSeen ?? 0}
-          filesHashed={progress?.filesHashed ?? 0}
-          photosCompared={progress?.photosCompared ?? 0}
+          finished={progress?.finished ?? false}
+          stage={progress?.stage ?? "listing"}
+          stageDone={progress?.stageDone ?? 0}
+          stageTotal={progress?.stageTotal ?? 0}
           skipped={progress?.skipped ?? 0}
           stopping={stopping}
           onStop={() => {

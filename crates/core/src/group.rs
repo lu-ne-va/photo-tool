@@ -80,12 +80,21 @@ pub struct LookalikePhoto {
 }
 
 pub fn with_name_matches(groups: Vec<Group>, photos: &[NameCandidate]) -> Vec<Group> {
+    with_name_matches_progress(groups, photos, &mut |_| {})
+}
+
+pub fn with_name_matches_progress(
+    groups: Vec<Group>,
+    photos: &[NameCandidate],
+    on_photo: &mut dyn FnMut(u64),
+) -> Vec<Group> {
     let stems: Vec<String> = photos
         .iter()
         .map(|photo| name_stem(&photo.path.to_string_lossy()))
         .collect();
     let mut parent: Vec<usize> = (0..photos.len()).collect();
     for left in 0..photos.len() {
+        on_photo(left as u64 + 1);
         for right in (left + 1)..photos.len() {
             if stems_match(&stems[left], &stems[right]) {
                 union(&mut parent, left, right);

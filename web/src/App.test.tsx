@@ -226,6 +226,9 @@ const progress = {
   filesHashed: 2,
   photosCompared: 0,
   skipped: 0,
+  stage: "thumbnails",
+  stageDone: 2,
+  stageTotal: 2,
   stopped: false,
   finished: true,
 }

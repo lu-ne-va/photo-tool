@@ -75,6 +75,7 @@ pub fn open_store(path: &Path) -> Result<Store, StoreError> {
             folder_name TEXT NOT NULL,
             finished_at_ms INTEGER NOT NULL,
             stopped INTEGER NOT NULL DEFAULT 0,
+            complete INTEGER NOT NULL DEFAULT 0,
             files_seen INTEGER NOT NULL DEFAULT 0,
             files_hashed INTEGER NOT NULL DEFAULT 0,
             photos_compared INTEGER NOT NULL DEFAULT 0,
@@ -118,27 +119,15 @@ pub fn open_store(path: &Path) -> Result<Store, StoreError> {
     ensure_column(&conn, "photo_embedding", "orientations", "BLOB")?;
     ensure_column(&conn, "photo_embedding", "crops", "BLOB")?;
     ensure_scan_table(&conn)?;
+    ensure_column(&conn, "scan", "complete", "INTEGER NOT NULL DEFAULT 0")?;
 
     let store = Store {
         conn,
         path: path.to_path_buf(),
     };
     migrate_legacy_scope(&store)?;
-    let stopped_ids: Vec<i64> = {
-        let mut stmt = store
-            .conn
-            .prepare("SELECT id FROM scan WHERE stopped = 1")
-            .map_err(sqlite_error)?;
-        let ids = stmt
-            .query_map([], |row| row.get(0))
-            .map_err(sqlite_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite_error)?;
-        ids
-    };
-    for scan_id in stopped_ids {
-        delete_scan(&store, scan_id)?;
-    }
+    backfill_complete_from_thumbnails(&store)?;
+    gc_incomplete_scans(&store)?;
     prune_saved_scans(&store)?;
     Ok(store)
 }
@@ -149,7 +138,7 @@ pub fn list_saved_scans(store: &Store) -> Result<Vec<ScanSummary>, StoreError> {
         .prepare(
             "SELECT id, root, folder_name, finished_at_ms
              FROM scan
-             WHERE stopped = 0
+             WHERE complete = 1
              ORDER BY finished_at_ms DESC
              LIMIT 3",
         )
@@ -227,7 +216,7 @@ pub fn prune_saved_scans(store: &Store) -> Result<(), StoreError> {
         let count: i64 = store
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM scan WHERE stopped = 0",
+                "SELECT COUNT(*) FROM scan WHERE complete = 1",
                 [],
                 |row| row.get(0),
             )
@@ -238,7 +227,7 @@ pub fn prune_saved_scans(store: &Store) -> Result<(), StoreError> {
         let oldest: i64 = store
             .conn
             .query_row(
-                "SELECT id FROM scan WHERE stopped = 0 ORDER BY finished_at_ms ASC LIMIT 1",
+                "SELECT id FROM scan WHERE complete = 1 ORDER BY finished_at_ms ASC LIMIT 1",
                 [],
                 |row| row.get(0),
             )
@@ -473,6 +462,7 @@ impl Store {
             photos_compared: u64_from_sql(photos_compared)?,
             photos_matched: u64_from_sql(photos_matched)?,
             skipped: u64_from_sql(skipped)?,
+            ..Progress::default()
         })
     }
 
@@ -528,9 +518,6 @@ impl Store {
         match written {
             Ok((scan_id, members)) => {
                 self.conn.execute_batch("COMMIT").map_err(sqlite_error)?;
-                if !stopped {
-                    prune_saved_scans(self)?;
-                }
                 Ok((scan_id, members))
             }
             Err(err) => {
@@ -550,9 +537,9 @@ impl Store {
         self.conn
             .execute(
                 "INSERT INTO scan
-                    (root, folder_name, finished_at_ms, stopped,
+                    (root, folder_name, finished_at_ms, stopped, complete,
                      files_seen, files_hashed, photos_compared, photos_matched, skipped)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     path_text(root),
                     folder_name_from_root(root),
@@ -569,6 +556,21 @@ impl Store {
         let scan_id = self.conn.last_insert_rowid();
         let members = self.insert_scan_groups(scan_id, groups)?;
         Ok((scan_id, members))
+    }
+
+    pub(crate) fn mark_scan_complete(&self, scan_id: i64) -> Result<(), StoreError> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE scan SET complete = 1, stopped = 0 WHERE id = ?1",
+                params![scan_id],
+            )
+            .map_err(sqlite_error)?;
+        if updated == 0 {
+            return Err(StoreError::Sqlite(format!("unknown scan {scan_id}")));
+        }
+        prune_saved_scans(self)?;
+        Ok(())
     }
 
     fn insert_scan_groups(
@@ -738,6 +740,7 @@ fn ensure_scan_table(conn: &Connection) -> Result<(), StoreError> {
             folder_name TEXT NOT NULL,
             finished_at_ms INTEGER NOT NULL,
             stopped INTEGER NOT NULL DEFAULT 0,
+            complete INTEGER NOT NULL DEFAULT 0,
             files_seen INTEGER NOT NULL DEFAULT 0,
             files_hashed INTEGER NOT NULL DEFAULT 0,
             photos_compared INTEGER NOT NULL DEFAULT 0,
@@ -746,6 +749,54 @@ fn ensure_scan_table(conn: &Connection) -> Result<(), StoreError> {
         );",
     )
     .map_err(sqlite_error)?;
+    Ok(())
+}
+
+fn backfill_complete_from_thumbnails(store: &Store) -> Result<(), StoreError> {
+    let ids: Vec<i64> = {
+        let mut stmt = store
+            .conn
+            .prepare("SELECT id FROM scan WHERE complete = 0 AND stopped = 0")
+            .map_err(sqlite_error)?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(sqlite_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_error)?;
+        rows
+    };
+    let Some(parent) = store.path.parent() else {
+        return Ok(());
+    };
+    for scan_id in ids {
+        let thumb_dir = parent.join(scan_id.to_string());
+        let has_thumb = thumb_dir.is_dir()
+            && fs::read_dir(&thumb_dir)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false);
+        if has_thumb {
+            store.mark_scan_complete(scan_id)?;
+        }
+    }
+    Ok(())
+}
+
+fn gc_incomplete_scans(store: &Store) -> Result<(), StoreError> {
+    let ids: Vec<i64> = {
+        let mut stmt = store
+            .conn
+            .prepare("SELECT id FROM scan WHERE complete = 0")
+            .map_err(sqlite_error)?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(sqlite_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_error)?;
+        rows
+    };
+    for scan_id in ids {
+        delete_scan(store, scan_id)?;
+    }
     Ok(())
 }
 
@@ -827,15 +878,16 @@ fn migrate_legacy_scope_inner(conn: &Connection) -> Result<(), StoreError> {
         let root_path = PathBuf::from(&root);
         conn.execute(
             "INSERT INTO scan (
-                id, root, folder_name, finished_at_ms, stopped,
+                id, root, folder_name, finished_at_ms, stopped, complete,
                 files_seen, files_hashed, photos_compared, photos_matched, skipped
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 scope_id,
                 root,
                 folder_name_from_root(&root_path),
                 finished_at_ms,
                 stopped,
+                i64::from(stopped == 0),
                 files_seen,
                 files_hashed,
                 photos_compared,

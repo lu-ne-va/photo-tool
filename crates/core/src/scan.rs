@@ -10,11 +10,40 @@ use image::DynamicImage;
 use crate::hash::{content_hash, prefix_hash, ContentHash, ExactGroup, HashError};
 use crate::similar::SimilarError;
 use crate::store::{Store, StoreError};
-use crate::walk::{list_files_with_skips, FileEntry, WalkError};
+use crate::walk::{list_files_with_skips_progress, FileEntry, WalkError};
 use crate::{
     color_percent, groups_from_exact, lookalike_score, photo_features,
-    with_lookalike_matches_until, with_name_matches, LookalikePhoto, NameCandidate, PhotoFeatures,
+    with_lookalike_matches_until, with_name_matches_progress, LookalikePhoto, NameCandidate,
+    PhotoFeatures,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScanStage {
+    #[default]
+    Listing,
+    Reading,
+    Hashing,
+    Naming,
+    Embedding,
+    Matching,
+    Saving,
+    Thumbnails,
+}
+
+impl ScanStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Listing => "listing",
+            Self::Reading => "reading",
+            Self::Hashing => "hashing",
+            Self::Naming => "naming",
+            Self::Embedding => "embedding",
+            Self::Matching => "matching",
+            Self::Saving => "saving",
+            Self::Thumbnails => "thumbnails",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Progress {
@@ -24,6 +53,9 @@ pub struct Progress {
     /// Photos whose lookalike pairs have all been scored.
     pub photos_matched: u64,
     pub skipped: u64,
+    pub stage: ScanStage,
+    pub stage_done: u64,
+    pub stage_total: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,11 +84,17 @@ pub fn run_scan(
         path: root.to_path_buf(),
         message: err.to_string(),
     })?;
-    let listed = list_files_with_skips(&root)?;
-    let mut progress = Progress {
-        skipped: listed.skipped,
-        ..Progress::default()
-    };
+    let mut progress = Progress::default();
+    let listed = list_files_with_skips_progress(&root, &mut |found| {
+        progress.stage = ScanStage::Listing;
+        progress.stage_done = found;
+        progress.stage_total = 0;
+        on_progress(progress);
+    })?;
+    progress.skipped = listed.skipped;
+    progress.stage = ScanStage::Reading;
+    progress.stage_done = 0;
+    progress.stage_total = listed.files.len() as u64;
     on_progress(progress);
     let (hashed, confirmed, mut stopped) =
         hash_files(store, listed.files, stop, &mut progress, &on_progress)?;
@@ -84,7 +122,22 @@ pub fn run_scan(
             size: file.size,
         })
         .collect();
-    let mut groups = with_name_matches(groups_from_exact(exact), &photos);
+    progress.stage = ScanStage::Naming;
+    progress.stage_done = 0;
+    progress.stage_total = photos.len() as u64;
+    on_progress(progress);
+    let mut groups = with_name_matches_progress(groups_from_exact(exact), &photos, &mut |done| {
+        progress.stage_done = done;
+        on_progress(progress);
+    });
+    let photo_total = exact_files
+        .iter()
+        .filter(|(file, _)| is_photo(&file.path))
+        .count() as u64;
+    progress.stage = ScanStage::Embedding;
+    progress.stage_done = 0;
+    progress.stage_total = photo_total;
+    on_progress(progress);
     let Embedded {
         features: embedded,
         unavailable: lookalike_unavailable,
@@ -104,6 +157,10 @@ pub fn run_scan(
             size: photo.size,
         })
         .collect();
+    progress.stage = ScanStage::Matching;
+    progress.stage_done = 0;
+    progress.stage_total = lookalikes.len() as u64;
+    on_progress(progress);
     let matched = with_lookalike_matches_until(
         groups,
         &lookalikes,
@@ -118,15 +175,30 @@ pub fn run_scan(
         stop,
         |photos| {
             progress.photos_matched = photos;
+            progress.stage_done = photos;
             on_progress(progress);
         },
     );
     stopped |= matched.stopped;
     groups = matched.groups;
 
+    progress.stage = ScanStage::Saving;
+    progress.stage_done = 1;
+    progress.stage_total = 1;
+    on_progress(progress);
     let (scan_id, members) = store.write_scan(&root, &groups, progress, stopped)?;
     if !stopped {
-        write_thumbnails(store, scan_id, &members)?;
+        write_thumbnails(store, scan_id, &members, &mut |done, total| {
+            progress.stage = ScanStage::Thumbnails;
+            progress.stage_done = done;
+            progress.stage_total = total;
+            on_progress(progress);
+        })?;
+        if stop.load(Ordering::SeqCst) {
+            stopped = true;
+        } else {
+            store.mark_scan_complete(scan_id)?;
+        }
     }
     Ok(ScanOutcome {
         scan_id,
@@ -151,12 +223,16 @@ fn hash_files(
     let mut cached_by_size: HashMap<u64, Vec<FileEntry>> = HashMap::new();
     let mut pending: HashMap<(u64, String), Vec<FileEntry>> = HashMap::new();
 
+    let read_total = files.len() as u64;
+    progress.stage = ScanStage::Reading;
+    progress.stage_total = read_total;
     for file in files {
         if stop.load(Ordering::SeqCst) {
             stopped = true;
             break;
         }
         progress.files_seen += 1;
+        progress.stage_done = progress.files_seen;
         if let Some(hash) = store.cached_hash(&file.path, file.size, file.modified_ms) {
             cached_by_size
                 .entry(file.size)
@@ -174,6 +250,21 @@ fn hash_files(
         on_progress(*progress);
     }
 
+    let hash_total: u64 = pending
+        .iter()
+        .map(|((size, prefix), group)| {
+            let confirm = group.len() >= 2 || prefix_matches_cached(&cached_by_size, *size, prefix);
+            if confirm {
+                group.len() as u64
+            } else {
+                0
+            }
+        })
+        .sum();
+    progress.stage = ScanStage::Hashing;
+    progress.stage_done = 0;
+    progress.stage_total = hash_total;
+    on_progress(*progress);
     let mut halt = false;
     for ((size, prefix), group) in pending {
         if halt || stop.load(Ordering::SeqCst) {
@@ -198,6 +289,7 @@ fn hash_files(
                 Ok(hash) => {
                     store.save_hash(&file.path, file.size, file.modified_ms, &hash)?;
                     progress.files_hashed += 1;
+                    progress.stage_done = progress.files_hashed;
                     confirmed.insert(file.path.clone());
                     hashed.push((file, hash));
                 }
@@ -296,6 +388,7 @@ fn embed_photos(
             continue;
         }
         progress.photos_compared += 1;
+        progress.stage_done = progress.photos_compared;
         if let Some(features) = store.cached_embedding(&file.path, file.size, file.modified_ms) {
             embedded.insert(file.path.clone(), features);
         } else if unavailable.is_none() {
@@ -463,6 +556,7 @@ fn write_thumbnails(
     store: &Store,
     scan_id: i64,
     members: &[(i64, PathBuf)],
+    on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<(), ScanError> {
     let dir = thumbnail_dir(store.database_path(), scan_id);
     if dir.exists() {
@@ -471,11 +565,15 @@ fn write_thumbnails(
             message: err.to_string(),
         })?;
     }
-    for (file_id, path) in members {
-        if browser_shows_image(path) || !is_photo(path) {
-            continue;
-        }
+    let targets: Vec<_> = members
+        .iter()
+        .filter(|(_, path)| is_photo(path) && !browser_shows_image(path))
+        .collect();
+    let total = targets.len() as u64;
+    on_progress(0, total);
+    for (done, (file_id, path)) in targets.iter().enumerate() {
         let _ = ensure_thumbnail(store.database_path(), scan_id, *file_id, path);
+        on_progress(done as u64 + 1, total);
     }
     Ok(())
 }
