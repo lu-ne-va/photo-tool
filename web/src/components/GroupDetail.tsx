@@ -1,6 +1,6 @@
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
-import { formatContentCreated, formatSize } from "../format"
+import { formatSize } from "../format"
 import { isPhotoPath } from "../photos"
 
 export type Member = {
@@ -12,7 +12,6 @@ export type Member = {
   checked: boolean
   resolved: boolean
   bar: number | null
-  contentCreated: string | null
 }
 
 export type GroupDetailData = {
@@ -23,14 +22,32 @@ export type GroupDetailData = {
 
 type GroupDetailProps = {
   detail: GroupDetailData
+  previewMemberId: number
+  onPreview: (memberId: number) => void
   onToggle: (memberId: number, checked: boolean) => void
   onDelete: () => void
 }
 
-export function GroupDetail({ detail, onToggle, onDelete }: GroupDetailProps) {
+export function GroupDetail({
+  detail,
+  previewMemberId,
+  onPreview,
+  onToggle,
+  onDelete,
+}: GroupDetailProps) {
+  const preview = detail.members.find((member) => member.id === previewMemberId)
   const canDelete = detail.members.some((member) => member.checked)
   return (
     <div className="flex flex-col gap-4">
+      {preview && isPhotoPath(preview.relativePath) && (
+        <div className="flex h-80 w-full items-center justify-center rounded-lg bg-muted">
+          <img
+            src={`/api/members/${preview.id}/preview`}
+            alt={preview.relativePath}
+            className="max-h-full max-w-full object-contain"
+          />
+        </div>
+      )}
       <ul className="m-0 flex list-none flex-col gap-2 p-0">
         {detail.members.map((member) => (
           <li
@@ -44,11 +61,13 @@ export function GroupDetail({ detail, onToggle, onDelete }: GroupDetailProps) {
               aria-label={member.relativePath}
             />
             {isPhotoPath(member.relativePath) && (
-              <img
-                src={`/api/members/${member.id}/thumb`}
-                alt=""
-                className="size-36 shrink-0 rounded bg-white object-contain"
-              />
+              <button type="button" onClick={() => onPreview(member.id)} className="shrink-0">
+                <img
+                  src={`/api/members/${member.id}/thumb`}
+                  alt=""
+                  className="size-12 rounded object-cover"
+                />
+              </button>
             )}
             <div className="flex min-w-0 flex-col">
               <span className="flex items-center gap-2">
@@ -58,11 +77,6 @@ export function GroupDetail({ detail, onToggle, onDelete }: GroupDetailProps) {
               <span className="text-sm text-muted-foreground">
                 {formatSize(member.size)} · {member.percent}% · {member.kind}
               </span>
-              {member.contentCreated && (
-                <span className="text-sm text-muted-foreground">
-                  {formatContentCreated(member.contentCreated)}
-                </span>
-              )}
             </div>
           </li>
         ))}
