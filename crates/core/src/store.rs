@@ -13,6 +13,13 @@ pub enum StoreError {
     Sqlite(String),
 }
 
+pub struct ScanSummary {
+    pub id: i64,
+    pub root: PathBuf,
+    pub folder_name: String,
+    pub finished_at_ms: i64,
+}
+
 pub struct Store {
     conn: Connection,
     path: PathBuf,
@@ -62,9 +69,11 @@ pub fn open_store(path: &Path) -> Result<Store, StoreError> {
             key TEXT PRIMARY KEY,
             value TEXT
         );
-        CREATE TABLE IF NOT EXISTS scope (
+        CREATE TABLE IF NOT EXISTS scan (
             id INTEGER PRIMARY KEY,
-            root TEXT NOT NULL UNIQUE,
+            root TEXT NOT NULL,
+            folder_name TEXT NOT NULL,
+            finished_at_ms INTEGER NOT NULL,
             stopped INTEGER NOT NULL DEFAULT 0,
             files_seen INTEGER NOT NULL DEFAULT 0,
             files_hashed INTEGER NOT NULL DEFAULT 0,
@@ -74,7 +83,7 @@ pub fn open_store(path: &Path) -> Result<Store, StoreError> {
         );
         CREATE TABLE IF NOT EXISTS duplicate_group (
             id INTEGER PRIMARY KEY,
-            scope_id INTEGER NOT NULL,
+            scan_id INTEGER NOT NULL,
             largest_path TEXT NOT NULL,
             reclaimable_bytes INTEGER NOT NULL,
             position INTEGER NOT NULL
@@ -91,12 +100,12 @@ pub fn open_store(path: &Path) -> Result<Store, StoreError> {
         );
         CREATE TABLE IF NOT EXISTS folder (
             id INTEGER PRIMARY KEY,
-            scope_id INTEGER NOT NULL,
+            scan_id INTEGER NOT NULL,
             parent_id INTEGER,
             rel_path TEXT NOT NULL,
             name TEXT NOT NULL,
             resolved INTEGER NOT NULL DEFAULT 0,
-            UNIQUE (scope_id, rel_path)
+            UNIQUE (scan_id, rel_path)
         );",
     )
     .map_err(sqlite_error)?;
@@ -108,17 +117,123 @@ pub fn open_store(path: &Path) -> Result<Store, StoreError> {
     )?;
     ensure_column(&conn, "photo_embedding", "orientations", "BLOB")?;
     ensure_column(&conn, "photo_embedding", "crops", "BLOB")?;
-    ensure_column(
-        &conn,
-        "scope",
-        "photos_matched",
-        "INTEGER NOT NULL DEFAULT 0",
-    )?;
+    ensure_scan_table(&conn)?;
 
-    Ok(Store {
+    let store = Store {
         conn,
         path: path.to_path_buf(),
-    })
+    };
+    migrate_legacy_scope(&store)?;
+    store
+        .conn
+        .execute("DELETE FROM scan WHERE stopped = 1", [])
+        .map_err(sqlite_error)?;
+    prune_saved_scans(&store)?;
+    Ok(store)
+}
+
+pub fn list_saved_scans(store: &Store) -> Result<Vec<ScanSummary>, StoreError> {
+    let mut stmt = store
+        .conn
+        .prepare(
+            "SELECT id, root, folder_name, finished_at_ms
+             FROM scan
+             WHERE stopped = 0
+             ORDER BY finished_at_ms DESC
+             LIMIT 3",
+        )
+        .map_err(sqlite_error)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(ScanSummary {
+                id: row.get(0)?,
+                root: PathBuf::from(row.get::<_, String>(1)?),
+                folder_name: row.get(2)?,
+                finished_at_ms: row.get(3)?,
+            })
+        })
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+    Ok(rows)
+}
+
+pub fn delete_scan(store: &Store, scan_id: i64) -> Result<(), StoreError> {
+    store
+        .conn
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(sqlite_error)?;
+    let result = (|| {
+        store
+            .conn
+            .execute(
+                "DELETE FROM group_member
+                 WHERE group_id IN (SELECT id FROM duplicate_group WHERE scan_id = ?1)",
+                params![scan_id],
+            )
+            .map_err(sqlite_error)?;
+        store
+            .conn
+            .execute(
+                "DELETE FROM duplicate_group WHERE scan_id = ?1",
+                params![scan_id],
+            )
+            .map_err(sqlite_error)?;
+        store
+            .conn
+            .execute("DELETE FROM folder WHERE scan_id = ?1", params![scan_id])
+            .map_err(sqlite_error)?;
+        let deleted = store
+            .conn
+            .execute("DELETE FROM scan WHERE id = ?1", params![scan_id])
+            .map_err(sqlite_error)?;
+        if deleted == 0 {
+            return Err(StoreError::Sqlite(format!("unknown scan {scan_id}")));
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => store.conn.execute_batch("COMMIT").map_err(sqlite_error)?,
+        Err(err) => {
+            let _ = store.conn.execute_batch("ROLLBACK");
+            return Err(err);
+        }
+    }
+    if let Some(parent) = store.path.parent() {
+        let thumb_dir = parent.join(scan_id.to_string());
+        if thumb_dir.is_dir() {
+            fs::remove_dir_all(&thumb_dir).map_err(|err| StoreError::Io {
+                path: thumb_dir,
+                message: err.to_string(),
+            })?;
+        }
+    }
+    Ok(())
+}
+
+pub fn prune_saved_scans(store: &Store) -> Result<(), StoreError> {
+    loop {
+        let count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM scan WHERE stopped = 0",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error)?;
+        if count <= 3 {
+            return Ok(());
+        }
+        let oldest: i64 = store
+            .conn
+            .query_row(
+                "SELECT id FROM scan WHERE stopped = 0 ORDER BY finished_at_ms ASC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error)?;
+        delete_scan(store, oldest)?;
+    }
 }
 
 impl Store {
@@ -256,30 +371,36 @@ impl Store {
 
     pub fn scope_id(&self, root: &Path) -> Result<i64, StoreError> {
         let root = canonical_root(root)?;
-        if let Some(id) = self.lookup_scope(&root)? {
+        if let Some(id) = self.lookup_latest_scan_for_root(&root)? {
             return Ok(id);
         }
+        let finished_at_ms = now_ms();
         self.conn
             .execute(
-                "INSERT INTO scope (root) VALUES (?1)",
-                params![path_text(&root)],
+                "INSERT INTO scan (root, folder_name, finished_at_ms, stopped)
+                 VALUES (?1, ?2, ?3, 0)",
+                params![
+                    path_text(&root),
+                    folder_name_from_root(&root),
+                    finished_at_ms,
+                ],
             )
             .map_err(sqlite_error)?;
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn groups(&self, scope_id: i64) -> Result<Vec<Group>, StoreError> {
+    pub fn groups(&self, scan_id: i64) -> Result<Vec<Group>, StoreError> {
         let mut group_stmt = self
             .conn
             .prepare(
                 "SELECT id, largest_path, reclaimable_bytes
                  FROM duplicate_group
-                 WHERE scope_id = ?1
+                 WHERE scan_id = ?1
                  ORDER BY position ASC",
             )
             .map_err(sqlite_error)?;
         let group_rows = group_stmt
-            .query_map(params![scope_id], |row| {
+            .query_map(params![scan_id], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -333,13 +454,13 @@ impl Store {
         Ok(groups)
     }
 
-    pub fn progress(&self, scope_id: i64) -> Result<Progress, StoreError> {
+    pub fn progress(&self, scan_id: i64) -> Result<Progress, StoreError> {
         let row = self
             .conn
             .query_row(
                 "SELECT files_seen, files_hashed, photos_compared, photos_matched, skipped
-                 FROM scope WHERE id = ?1",
-                params![scope_id],
+                 FROM scan WHERE id = ?1",
+                params![scan_id],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
@@ -353,7 +474,7 @@ impl Store {
             .optional()
             .map_err(sqlite_error)?;
         let Some((files_seen, files_hashed, photos_compared, photos_matched, skipped)) = row else {
-            return Err(StoreError::Sqlite(format!("unknown scope {scope_id}")));
+            return Err(StoreError::Sqlite(format!("unknown scan {scan_id}")));
         };
         Ok(Progress {
             files_seen: u64_from_sql(files_seen)?,
@@ -428,10 +549,10 @@ impl Store {
         }
     }
 
-    fn lookup_scope(&self, root: &Path) -> Result<Option<i64>, StoreError> {
+    fn lookup_latest_scan_for_root(&self, root: &Path) -> Result<Option<i64>, StoreError> {
         self.conn
             .query_row(
-                "SELECT id FROM scope WHERE root = ?1",
+                "SELECT id FROM scan WHERE root = ?1 ORDER BY finished_at_ms DESC LIMIT 1",
                 params![path_text(root)],
                 |row| row.get(0),
             )
@@ -441,7 +562,7 @@ impl Store {
 
     fn replace_scope_groups(
         &self,
-        scope_id: i64,
+        scan_id: i64,
         groups: &[Group],
         progress: Progress,
         stopped: bool,
@@ -449,28 +570,29 @@ impl Store {
         self.conn
             .execute(
                 "DELETE FROM group_member
-                 WHERE group_id IN (SELECT id FROM duplicate_group WHERE scope_id = ?1)",
-                params![scope_id],
+                 WHERE group_id IN (SELECT id FROM duplicate_group WHERE scan_id = ?1)",
+                params![scan_id],
             )
             .map_err(sqlite_error)?;
         self.conn
             .execute(
-                "DELETE FROM duplicate_group WHERE scope_id = ?1",
-                params![scope_id],
+                "DELETE FROM duplicate_group WHERE scan_id = ?1",
+                params![scan_id],
             )
             .map_err(sqlite_error)?;
         self.conn
             .execute(
-                "UPDATE folder SET resolved = 0 WHERE scope_id = ?1",
-                params![scope_id],
+                "UPDATE folder SET resolved = 0 WHERE scan_id = ?1",
+                params![scan_id],
             )
             .map_err(sqlite_error)?;
         self.conn
             .execute(
-                "UPDATE scope
+                "UPDATE scan
                  SET stopped = ?1, files_seen = ?2, files_hashed = ?3,
-                     photos_compared = ?4, photos_matched = ?5, skipped = ?6
-                 WHERE id = ?7",
+                     photos_compared = ?4, photos_matched = ?5, skipped = ?6,
+                     finished_at_ms = ?7
+                 WHERE id = ?8",
                 params![
                     i64::from(stopped),
                     sql_u64(progress.files_seen)?,
@@ -478,7 +600,8 @@ impl Store {
                     sql_u64(progress.photos_compared)?,
                     sql_u64(progress.photos_matched)?,
                     sql_u64(progress.skipped)?,
-                    scope_id,
+                    now_ms(),
+                    scan_id,
                 ],
             )
             .map_err(sqlite_error)?;
@@ -488,10 +611,10 @@ impl Store {
             self.conn
                 .execute(
                     "INSERT INTO duplicate_group
-                        (scope_id, largest_path, reclaimable_bytes, position)
+                        (scan_id, largest_path, reclaimable_bytes, position)
                      VALUES (?1, ?2, ?3, ?4)",
                     params![
-                        scope_id,
+                        scan_id,
                         path_text(&group.largest_path),
                         sql_u64(group.reclaimable_bytes)?,
                         i64::try_from(position).map_err(|_| {
@@ -622,6 +745,193 @@ fn member_kind(kind: &str) -> Result<MemberKind, StoreError> {
 
 fn sqlite_error(err: rusqlite::Error) -> StoreError {
     StoreError::Sqlite(err.to_string())
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn folder_name_from_root(root: &Path) -> String {
+    root.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.to_string_lossy().into_owned())
+}
+
+fn ensure_scan_table(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS scan (
+            id INTEGER PRIMARY KEY,
+            root TEXT NOT NULL,
+            folder_name TEXT NOT NULL,
+            finished_at_ms INTEGER NOT NULL,
+            stopped INTEGER NOT NULL DEFAULT 0,
+            files_seen INTEGER NOT NULL DEFAULT 0,
+            files_hashed INTEGER NOT NULL DEFAULT 0,
+            photos_compared INTEGER NOT NULL DEFAULT 0,
+            photos_matched INTEGER NOT NULL DEFAULT 0,
+            skipped INTEGER NOT NULL DEFAULT 0
+        );",
+    )
+    .map_err(sqlite_error)?;
+    Ok(())
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, StoreError> {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |_| Ok(()),
+    )
+    .optional()
+    .map_err(sqlite_error)
+    .map(|row| row.is_some())
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(sqlite_error)?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+    Ok(names.iter().any(|name| name == column))
+}
+
+fn migrate_legacy_scope(store: &Store) -> Result<(), StoreError> {
+    if !table_exists(store.connection(), "scope")? {
+        return Ok(());
+    }
+    store
+        .conn
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(sqlite_error)?;
+    let result = migrate_legacy_scope_inner(store.connection());
+    match result {
+        Ok(()) => store.conn.execute_batch("COMMIT").map_err(sqlite_error),
+        Err(err) => {
+            let _ = store.conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
+fn migrate_legacy_scope_inner(conn: &Connection) -> Result<(), StoreError> {
+    ensure_scan_table(conn)?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, root, stopped, files_seen, files_hashed, photos_compared, photos_matched, skipped
+             FROM scope
+             ORDER BY id ASC",
+        )
+        .map_err(sqlite_error)?;
+    let scopes = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+
+    let mut scope_to_scan = std::collections::HashMap::new();
+    let base_ms = now_ms();
+    for (index, (scope_id, root, stopped, files_seen, files_hashed, photos_compared, photos_matched, skipped)) in
+        scopes.into_iter().enumerate()
+    {
+        let finished_at_ms = base_ms + i64::try_from(index).map_err(|_| {
+            StoreError::Sqlite("scope index overflow".to_string())
+        })?;
+        let root_path = PathBuf::from(&root);
+        conn.execute(
+            "INSERT INTO scan (
+                root, folder_name, finished_at_ms, stopped,
+                files_seen, files_hashed, photos_compared, photos_matched, skipped
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                root,
+                folder_name_from_root(&root_path),
+                finished_at_ms,
+                stopped,
+                files_seen,
+                files_hashed,
+                photos_compared,
+                photos_matched,
+                skipped,
+            ],
+        )
+        .map_err(sqlite_error)?;
+        scope_to_scan.insert(scope_id, conn.last_insert_rowid());
+    }
+
+    if table_exists(conn, "duplicate_group")? && table_has_column(conn, "duplicate_group", "scope_id")? {
+        conn.execute_batch(
+            "CREATE TABLE duplicate_group_new (
+                id INTEGER PRIMARY KEY,
+                scan_id INTEGER NOT NULL,
+                largest_path TEXT NOT NULL,
+                reclaimable_bytes INTEGER NOT NULL,
+                position INTEGER NOT NULL
+             );
+             INSERT INTO duplicate_group_new (id, scan_id, largest_path, reclaimable_bytes, position)
+             SELECT id, scope_id, largest_path, reclaimable_bytes, position
+             FROM duplicate_group;
+             DROP TABLE duplicate_group;
+             ALTER TABLE duplicate_group_new RENAME TO duplicate_group;",
+        )
+        .map_err(sqlite_error)?;
+        for (scope_id, scan_id) in &scope_to_scan {
+            conn.execute(
+                "UPDATE duplicate_group SET scan_id = ?1 WHERE scan_id = ?2",
+                params![scan_id, scope_id],
+            )
+            .map_err(sqlite_error)?;
+        }
+    }
+
+    if table_exists(conn, "folder")? && table_has_column(conn, "folder", "scope_id")? {
+        conn.execute_batch(
+            "CREATE TABLE folder_new (
+                id INTEGER PRIMARY KEY,
+                scan_id INTEGER NOT NULL,
+                parent_id INTEGER,
+                rel_path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                UNIQUE (scan_id, rel_path)
+             );
+             INSERT INTO folder_new (id, scan_id, parent_id, rel_path, name, resolved)
+             SELECT id, scope_id, parent_id, rel_path, name, resolved
+             FROM folder;
+             DROP TABLE folder;
+             ALTER TABLE folder_new RENAME TO folder;",
+        )
+        .map_err(sqlite_error)?;
+        for (scope_id, scan_id) in &scope_to_scan {
+            conn.execute(
+                "UPDATE folder SET scan_id = ?1 WHERE scan_id = ?2",
+                params![scan_id, scope_id],
+            )
+            .map_err(sqlite_error)?;
+        }
+    }
+
+    conn.execute("DROP TABLE IF EXISTS scope", [])
+        .map_err(sqlite_error)?;
+    Ok(())
 }
 
 fn ensure_column(

@@ -74,7 +74,7 @@ fn member_path(store: &Store, member_id: i64) -> Result<(PathBuf, PathBuf), Rena
             "SELECT m.path, s.root
              FROM group_member m
              JOIN duplicate_group g ON g.id = m.group_id
-             JOIN scope s ON s.id = g.scope_id
+             JOIN scan s ON s.id = g.scan_id
              WHERE m.id = ?1",
             [member_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),

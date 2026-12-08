@@ -24,6 +24,9 @@ pub use similar::{
     model_runs, photo_features, structure_percent, ColorSignature, Embedding, PhotoFeatures,
     SimilarError, COLOR_SOFT, MODEL_ENV, STRUCTURE_COLOR_WAIVE, STRUCTURE_JOIN,
 };
-pub use store::{app_support_dir, open_store, Store, StoreError};
+pub use store::{
+    app_support_dir, delete_scan, list_saved_scans, open_store, prune_saved_scans, ScanSummary,
+    Store, StoreError,
+};
 pub use trash::{move_to_trash, TrashOutcome};
 pub use walk::{list_files, FileEntry, WalkError};

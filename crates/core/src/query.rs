@@ -121,7 +121,7 @@ pub fn groups_for_folder(store: &Store, folder_id: i64) -> Result<Vec<FolderGrou
             "SELECT g.id, m.id, m.path
              FROM duplicate_group g
              JOIN group_member m ON m.group_id = g.id
-             WHERE g.scope_id = ?1
+             WHERE g.scan_id = ?1
              ORDER BY g.reclaimable_bytes DESC, g.position ASC, m.position ASC",
         )
         .map_err(sqlite_error)?;
@@ -180,9 +180,9 @@ pub fn group_detail(store: &Store, group_id: i64) -> Result<GroupDetail, StoreEr
     let conn = store.connection();
     let header = conn
         .query_row(
-            "SELECT g.scope_id, g.largest_path, s.root
+            "SELECT g.scan_id, g.largest_path, s.root
              FROM duplicate_group g
-             JOIN scope s ON s.id = g.scope_id
+             JOIN scan s ON s.id = g.scan_id
              WHERE g.id = ?1",
             params![group_id],
             |row| {
@@ -292,16 +292,16 @@ fn sync_folders(
         let name = folder_name(root, &rel_path);
         seen.insert(rel_path.clone());
         conn.execute(
-            "INSERT INTO folder (scope_id, rel_path, name, resolved)
+            "INSERT INTO folder (scan_id, rel_path, name, resolved)
              VALUES (?1, ?2, ?3, 0)
-             ON CONFLICT(scope_id, rel_path) DO UPDATE SET name = excluded.name",
+             ON CONFLICT(scan_id, rel_path) DO UPDATE SET name = excluded.name",
             params![scope_id, rel_path, name],
         )
         .map_err(sqlite_error)?;
     }
 
     let mut stmt = conn
-        .prepare("SELECT id, rel_path FROM folder WHERE scope_id = ?1")
+        .prepare("SELECT id, rel_path FROM folder WHERE scan_id = ?1")
         .map_err(sqlite_error)?;
     let existing = stmt
         .query_map(params![scope_id], |row| {
@@ -340,7 +340,7 @@ fn load_folders(store: &Store, scope_id: i64) -> Result<Vec<StoredFolder>, Store
         .prepare(
             "SELECT id, parent_id, rel_path, name, resolved
              FROM folder
-             WHERE scope_id = ?1
+             WHERE scan_id = ?1
              ORDER BY rel_path ASC",
         )
         .map_err(sqlite_error)?;
@@ -371,7 +371,7 @@ fn direct_counts(
             "SELECT m.path, g.id
              FROM group_member m
              JOIN duplicate_group g ON g.id = m.group_id
-             WHERE g.scope_id = ?1",
+             WHERE g.scan_id = ?1",
         )
         .map_err(sqlite_error)?;
     let rows = stmt
@@ -427,7 +427,7 @@ fn folder_location(store: &Store, folder_id: i64) -> Result<(i64, String), Store
     let row = store
         .connection()
         .query_row(
-            "SELECT scope_id, rel_path FROM folder WHERE id = ?1",
+            "SELECT scan_id, rel_path FROM folder WHERE id = ?1",
             params![folder_id],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
         )
@@ -440,7 +440,7 @@ fn scope_root(store: &Store, scope_id: i64) -> Result<PathBuf, StoreError> {
     let root = store
         .connection()
         .query_row(
-            "SELECT root FROM scope WHERE id = ?1",
+            "SELECT root FROM scan WHERE id = ?1",
             params![scope_id],
             |row| row.get::<_, String>(0),
         )
@@ -453,7 +453,7 @@ fn scope_root(store: &Store, scope_id: i64) -> Result<PathBuf, StoreError> {
 fn resolved_folders(store: &Store, scope_id: i64) -> Result<HashMap<String, bool>, StoreError> {
     let conn = store.connection();
     let mut stmt = conn
-        .prepare("SELECT rel_path, resolved FROM folder WHERE scope_id = ?1")
+        .prepare("SELECT rel_path, resolved FROM folder WHERE scan_id = ?1")
         .map_err(sqlite_error)?;
     let rows = stmt
         .query_map(params![scope_id], |row| {
