@@ -39,18 +39,26 @@ function compareName(a: { name: string }, b: { name: string }): number {
   return a.name.localeCompare(b.name)
 }
 
-function memberSortKey(file: FolderFile): string {
-  return `${file.name}\0${file.relativePath}`
+function compareMember(a: FolderFile, b: FolderFile): number {
+  const byName = a.name.localeCompare(b.name)
+  if (byName !== 0) return byName
+  return a.relativePath.localeCompare(b.relativePath)
+}
+
+function earliestContentCreated(dates: string[]): string {
+  return dates.reduce((earliest, d) =>
+    Date.parse(d) < Date.parse(earliest) ? d : earliest,
+  )
 }
 
 function collapseGroup(groupId: number, members: FolderFile[]): FolderRow {
-  const ordered = [...members].sort((a, b) => memberSortKey(a).localeCompare(memberSortKey(b)))
+  const ordered = [...members].sort(compareMember)
   const lead = ordered[0]!
   const dated = ordered
     .map((f) => f.contentCreated)
     .filter((d): d is string => d !== null)
   const contentCreated =
-    dated.length === 0 ? null : dated.reduce((min, d) => (d < min ? d : min))
+    dated.length === 0 ? null : earliestContentCreated(dated)
 
   const memberIds = ordered
     .map((f) => f.memberId)

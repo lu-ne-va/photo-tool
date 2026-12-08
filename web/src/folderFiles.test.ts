@@ -20,6 +20,58 @@ test("one group row uses the earliest date and the first name", () => {
   expect(group.memberIds).toEqual([1, 2])
 })
 
+test("group lead is photo.jpg when grouped with photo.jpg.bak", () => {
+  const grouped: FolderFile[] = [
+    {
+      name: "photo.jpg.bak",
+      relativePath: "album/photo.jpg.bak",
+      contentCreated: null,
+      memberId: 2,
+      groupId: 1,
+      groupCopyCount: 2,
+    },
+    {
+      name: "photo.jpg",
+      relativePath: "album/photo.jpg",
+      contentCreated: null,
+      memberId: 1,
+      groupId: 1,
+      groupCopyCount: 2,
+    },
+  ]
+  const group = folderRows(grouped, "name-asc")[0]
+  expect(group?.kind).toBe("group")
+  if (group?.kind !== "group") return
+  expect(group.name).toBe("photo.jpg")
+  expect(group.relativePath).toBe("album/photo.jpg")
+  expect(group.memberIds).toEqual([1, 2])
+})
+
+test("group date is earliest instant, not lexicographic minimum string", () => {
+  const grouped: FolderFile[] = [
+    {
+      name: "a.jpg",
+      relativePath: "x/a.jpg",
+      contentCreated: "2020-01-01T10:00:00-05:00",
+      memberId: 1,
+      groupId: 3,
+      groupCopyCount: 2,
+    },
+    {
+      name: "b.jpg",
+      relativePath: "x/b.jpg",
+      contentCreated: "2020-01-01T12:00:00+00:00",
+      memberId: 2,
+      groupId: 3,
+      groupCopyCount: 2,
+    },
+  ]
+  const group = folderRows(grouped, "name-asc")[0]
+  expect(group?.kind).toBe("group")
+  if (group?.kind !== "group") return
+  expect(group.contentCreated).toBe("2020-01-01T12:00:00+00:00")
+})
+
 test("date and copy sorts put undated rows last and count a loose file as one", () => {
   expect(folderRows(files, "date-newest").map((row) => row.name)).toEqual(["d.jpg", "a.jpg", "c.jpg"])
   expect(folderRows(files, "date-oldest").map((row) => row.name)).toEqual(["a.jpg", "d.jpg", "c.jpg"])
