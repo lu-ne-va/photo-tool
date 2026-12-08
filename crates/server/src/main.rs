@@ -2,14 +2,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::Uri;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -277,6 +277,11 @@ fn router(app: App) -> Router {
         .route("/api/folders/:folder_id/resolved", post(post_resolved))
         .route("/api/folders/:folder_id/groups", get(folder_groups))
         .route("/api/folders/:folder_id/files", get(folder_files))
+        .route("/api/folders/:folder_id/file/thumb", get(folder_file_thumb))
+        .route(
+            "/api/folders/:folder_id/file/preview",
+            get(folder_file_preview),
+        )
         .route("/api/groups/:group_id", get(group))
         .route("/api/groups/:group_id/trash", post(trash_group))
         .route("/api/members/:member_id/checked", post(post_checked))
@@ -558,6 +563,181 @@ async fn folder_files(
             })
             .collect(),
     ))
+}
+
+#[derive(Deserialize)]
+struct FilePathQuery {
+    path: String,
+}
+
+struct ResolvedFolderFile {
+    path: PathBuf,
+    scan_id: i64,
+}
+
+async fn folder_file_thumb(
+    State(app): State<App>,
+    AxumPath(folder_id): AxumPath<i64>,
+    Query(query): Query<FilePathQuery>,
+) -> Result<Response, ApiError> {
+    let database = app.database.clone();
+    let store = Arc::clone(&app.store);
+    let relative_path = query.path;
+    let (bytes, content_type) = blocking(move || {
+        let _guard = store.lock().expect("store lock");
+        let resolved = resolve_folder_file(&database, folder_id, &relative_path)?;
+        if let Some(member_id) = member_id_at(&database, resolved.scan_id, &resolved.path)? {
+            let thumb = ensure_thumbnail(&database, resolved.scan_id, member_id, &resolved.path)
+                .map_err(|err| ApiError::not_found(scan_error_message(&err)))?;
+            let content_type = content_type_for(&thumb);
+            return Ok((read_file(&thumb)?, content_type));
+        }
+        if !browser_shows_image(&resolved.path) {
+            return Err(ApiError::not_found("no thumbnail for this file"));
+        }
+        let content_type = content_type_for(&resolved.path);
+        Ok((read_file(&resolved.path)?, content_type))
+    })
+    .await?;
+    Ok(bytes_response(bytes, content_type))
+}
+
+async fn folder_file_preview(
+    State(app): State<App>,
+    headers: HeaderMap,
+    AxumPath(folder_id): AxumPath<i64>,
+    Query(query): Query<FilePathQuery>,
+) -> Result<Response, ApiError> {
+    let database = app.database.clone();
+    let store = Arc::clone(&app.store);
+    let relative_path = query.path;
+    let (path, content_type) = blocking(move || {
+        let _guard = store.lock().expect("store lock");
+        let path = file_in_folder(&database, folder_id, &relative_path)?;
+        let content_type = content_type_for(&path);
+        Ok((path, content_type))
+    })
+    .await?;
+    if is_video_file(&path) {
+        return stream_file(path, content_type, headers.get(header::RANGE)).await;
+    }
+    let bytes = blocking(move || read_file(&path)).await?;
+    Ok(bytes_response(bytes, content_type))
+}
+
+fn file_in_folder(
+    database: &Path,
+    folder_id: i64,
+    relative_path: &str,
+) -> Result<PathBuf, ApiError> {
+    Ok(resolve_folder_file(database, folder_id, relative_path)?.path)
+}
+
+fn resolve_folder_file(
+    database: &Path,
+    folder_id: i64,
+    relative_path: &str,
+) -> Result<ResolvedFolderFile, ApiError> {
+    if !stays_in_folder(relative_path) {
+        return Err(ApiError::not_found("file is outside the folder"));
+    }
+    let conn = open_sql(database)?;
+    let folder = conn
+        .query_row(
+            "SELECT scan_id, rel_path FROM folder WHERE id = ?1",
+            [folder_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let Some((scan_id, rel_path)) = folder else {
+        return Err(ApiError::not_found(format!("unknown folder {folder_id}")));
+    };
+    let root = conn
+        .query_row(
+            "SELECT root FROM scan WHERE id = ?1",
+            [scan_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let Some(root) = root else {
+        return Err(ApiError::not_found(format!("unknown scan {scan_id}")));
+    };
+    let root = PathBuf::from(root);
+    let path = root.join(relative_path);
+    let parent = path
+        .parent()
+        .ok_or_else(|| ApiError::not_found("file is outside the folder"))?;
+    if relative_to_root(&root, parent).as_deref() != Some(rel_path.as_str()) {
+        return Err(ApiError::not_found("file is outside the folder"));
+    }
+    let regular = fs::symlink_metadata(&path)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false);
+    if !regular {
+        return Err(ApiError::not_found(format!("missing {}", path.display())));
+    }
+    Ok(ResolvedFolderFile { path, scan_id })
+}
+
+fn stays_in_folder(relative_path: &str) -> bool {
+    if relative_path.is_empty() || relative_path.starts_with('/') || relative_path.contains('\\') {
+        return false;
+    }
+    let mut seen = false;
+    for component in Path::new(relative_path).components() {
+        if !matches!(component, Component::Normal(_)) {
+            return false;
+        }
+        seen = true;
+    }
+    seen
+}
+
+fn relative_to_root(root: &Path, path: &Path) -> Option<String> {
+    if path == root {
+        return Some(String::new());
+    }
+    let relative = path.strip_prefix(root).ok()?;
+    if relative
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(
+        relative
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+fn member_id_at(database: &Path, scan_id: i64, path: &Path) -> Result<Option<i64>, ApiError> {
+    let conn = open_sql(database)?;
+    let path_text = path.to_string_lossy().into_owned();
+    conn.query_row(
+        "SELECT m.id
+         FROM group_member m
+         JOIN duplicate_group g ON g.id = m.group_id
+         WHERE g.scan_id = ?1 AND m.path = ?2",
+        (scan_id, path_text),
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|err| ApiError::internal(err.to_string()))
+}
+
+fn browser_shows_image(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase())
+            .as_deref(),
+        Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp")
+    )
 }
 
 async fn group(

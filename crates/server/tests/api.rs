@@ -391,6 +391,43 @@ fn folder_files() {
 }
 
 #[test]
+fn folder_file_media() {
+    let server = TestServer::start();
+    let addr = server.addr;
+    let root = server.root.to_str().unwrap();
+    let run_id = post_scan(addr, root);
+    let (folder_id, _groups) = wait_for_copies(addr, run_id);
+
+    let only = server.root.join("copies/only.jpg");
+    RgbImage::from_fn(8, 8, |x, y| image::Rgb([(x * 11) as u8, (y * 7) as u8, 40]))
+        .save(&only)
+        .unwrap();
+
+    let (thumb_status, thumb) = exchange(
+        addr,
+        "GET",
+        &format!(
+            "/api/folders/{folder_id}/file/thumb?path={}",
+            "copies%2Fonly.jpg"
+        ),
+        None,
+    );
+    assert_eq!(thumb_status, 200);
+    assert_eq!(thumb, fs::read(&only).unwrap());
+
+    let (outside_status, _) = exchange(
+        addr,
+        "GET",
+        &format!(
+            "/api/folders/{folder_id}/file/preview?path={}",
+            "..%2Fsecret.jpg"
+        ),
+        None,
+    );
+    assert_eq!(outside_status, 404);
+}
+
+#[test]
 fn scans_list_empty_then_one_after_successful_finish() {
     let server = TestServer::start();
     let addr = server.addr;
