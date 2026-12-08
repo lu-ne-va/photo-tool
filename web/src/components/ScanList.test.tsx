@@ -8,6 +8,50 @@ afterEach(() => {
   cleanup()
 })
 
+test("shows read-only match options on the tile", () => {
+  render(
+    <ScanList
+      scans={[
+        {
+          id: 1,
+          folderName: "Vacation",
+          finishedAtMs: 1_700_000_000_000,
+          matchNames: true,
+          matchLookalikes: true,
+          structureJoin: 75,
+          colorSoft: 45,
+          structureColorWaive: 88,
+        },
+      ]}
+      onSelect={() => {}}
+    />,
+  )
+  expect(screen.getByText("Exact · Names · Lookalikes (75 / 45 / 88)")).toBeInTheDocument()
+})
+
+test("omits names and lookalikes on the tile when unchecked", () => {
+  render(
+    <ScanList
+      scans={[
+        {
+          id: 2,
+          folderName: "Subset",
+          finishedAtMs: 0,
+          matchNames: false,
+          matchLookalikes: false,
+          structureJoin: 75,
+          colorSoft: 45,
+          structureColorWaive: 88,
+        },
+      ]}
+      onSelect={() => {}}
+    />,
+  )
+  expect(screen.getByText("Exact")).toBeInTheDocument()
+  expect(screen.queryByText(/Names/)).not.toBeInTheDocument()
+  expect(screen.queryByText(/Lookalikes/)).not.toBeInTheDocument()
+})
+
 test("shows folder name and formatted finished time", () => {
   render(
     <ScanList

@@ -1,15 +1,37 @@
 import { formatFinishedAtMs } from "../format"
+import { defaultScanMatchOptions } from "./ScanMatchOptions"
 
 export type ScanListItem = {
   id: number
   folderName: string
   finishedAtMs: number
+  matchNames?: boolean
+  matchLookalikes?: boolean
+  structureJoin?: number
+  colorSoft?: number
+  structureColorWaive?: number
 }
 
 type ScanListProps = {
   scans: ScanListItem[]
   onSelect: (id: number) => void
   disabled?: boolean
+}
+
+export function formatScanMatchSummary(scan: ScanListItem): string {
+  const matchNames = scan.matchNames ?? defaultScanMatchOptions.matchNames
+  const matchLookalikes = scan.matchLookalikes ?? defaultScanMatchOptions.matchLookalikes
+  const structureJoin = scan.structureJoin ?? defaultScanMatchOptions.structureJoin
+  const colorSoft = scan.colorSoft ?? defaultScanMatchOptions.colorSoft
+  const structureColorWaive =
+    scan.structureColorWaive ?? defaultScanMatchOptions.structureColorWaive
+
+  const parts = ["Exact"]
+  if (matchNames) parts.push("Names")
+  if (matchLookalikes) {
+    parts.push(`Lookalikes (${structureJoin} / ${colorSoft} / ${structureColorWaive})`)
+  }
+  return parts.join(" · ")
 }
 
 export function ScanList({ scans, onSelect, disabled = false }: ScanListProps) {
@@ -30,6 +52,7 @@ export function ScanList({ scans, onSelect, disabled = false }: ScanListProps) {
             <span className="text-sm text-muted-foreground">
               {formatFinishedAtMs(scan.finishedAtMs)}
             </span>
+            <span className="text-sm text-muted-foreground">{formatScanMatchSummary(scan)}</span>
           </button>
         </li>
       ))}

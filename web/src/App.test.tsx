@@ -18,6 +18,71 @@ function emptyScansList() {
   return json({ scans: [] })
 }
 
+test("POST body includes matchNames matchLookalikes and thresholds", async () => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith("/api/scans") && init?.method !== "POST") return emptyScansList()
+    if (url.endsWith("/api/pick-folder") && init?.method === "POST") return json({ path: "/photos" })
+    if (url.endsWith("/api/scans") && init?.method === "POST") return json({ runId: 7 })
+    if (url.endsWith("/api/runs/7")) return json({ ...finishedProgress, finished: false })
+    return new Response("missing", { status: 404 })
+  })
+  vi.stubGlobal("fetch", fetchMock)
+
+  const user = userEvent.setup()
+  mountApp(<App />)
+  await user.click(screen.getByRole("checkbox", { name: /Find lookalikes/ }))
+  await user.click(screen.getByRole("button", { name: "Choose folder" }))
+  await waitFor(() => {
+    const post = fetchMock.mock.calls.find(
+      (call) => String(call[0]).endsWith("/api/scans") && call[1]?.method === "POST",
+    )
+    expect(post).toBeDefined()
+    const body = JSON.parse(post![1]!.body as string)
+    expect(body).toMatchObject({
+      root: "/photos",
+      matchNames: true,
+      matchLookalikes: false,
+      structureJoin: 75,
+      colorSoft: 45,
+      structureColorWaive: 88,
+    })
+  })
+})
+
+test("progress stub with skipLookalikes paints skipped stages", async () => {
+  const inProgress = {
+    filesSeen: 5,
+    filesHashed: 5,
+    photosCompared: 0,
+    skipped: 0,
+    stage: "naming",
+    stageDone: 0,
+    stageTotal: 0,
+    skipNaming: false,
+    skipLookalikes: true,
+    stopped: false,
+    finished: false,
+  }
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith("/api/scans") && init?.method !== "POST") return emptyScansList()
+      if (url.endsWith("/api/pick-folder") && init?.method === "POST") return json({ path: "/photos" })
+      if (url.endsWith("/api/scans") && init?.method === "POST") return json({ runId: 7 })
+      if (url.endsWith("/api/runs/7")) return json(inProgress)
+      return new Response("missing", { status: 404 })
+    }),
+  )
+
+  const user = userEvent.setup()
+  mountApp(<App />)
+  await user.click(screen.getByRole("button", { name: "Choose folder" }))
+  expect(await screen.findByText(/Embedding photos \(skipped\)/)).toHaveClass("text-red-600")
+  expect(screen.getByText(/Matching lookalikes \(skipped\)/)).toHaveClass("text-red-600")
+})
+
 test("reload shows saved scans and does not open panes", async () => {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)

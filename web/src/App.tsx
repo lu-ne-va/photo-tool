@@ -4,6 +4,11 @@ import { FolderTree, type Folder } from "./components/FolderTree"
 import { GroupDetail, type GroupDetailData } from "./components/GroupDetail"
 import { GroupList, type GroupRow } from "./components/GroupList"
 import { ScanList, type ScanListItem } from "./components/ScanList"
+import {
+  defaultScanMatchOptions,
+  ScanMatchOptions,
+  type ScanMatchOptionsValue,
+} from "./components/ScanMatchOptions"
 import { ScanProgress } from "./components/ScanProgress"
 
 type WireGroup = {
@@ -25,6 +30,8 @@ type ScanSnapshot = {
   stage?: string
   stageDone?: number
   stageTotal?: number
+  skipNaming?: boolean
+  skipLookalikes?: boolean
   stopped: boolean
   finished: boolean
   scanId?: number
@@ -37,6 +44,7 @@ type TrashResult = { trashed: number[]; errors: TrashError[] }
 
 export default function App() {
   const [root, setRoot] = useState("")
+  const [matchOptions, setMatchOptions] = useState<ScanMatchOptionsValue>(defaultScanMatchOptions)
   const [picking, setPicking] = useState(false)
   const [stopping, setStopping] = useState(false)
   const [scanning, setScanning] = useState(false)
@@ -200,7 +208,7 @@ export default function App() {
       const response = await fetch("/api/scans", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ root: rootPath }),
+        body: JSON.stringify({ root: rootPath, ...matchOptions }),
       })
       if (!alive.current) return
       if (!response.ok) {
@@ -457,6 +465,13 @@ export default function App() {
           </>
         )}
       </div>
+      {!showPanes && (
+        <ScanMatchOptions
+          value={matchOptions}
+          onChange={setMatchOptions}
+          disabled={scanning || picking}
+        />
+      )}
       {error && <p role="alert">{error}</p>}
       {(scanning || progress) && (
         <ScanProgress
@@ -466,6 +481,8 @@ export default function App() {
           stageDone={progress?.stageDone ?? 0}
           stageTotal={progress?.stageTotal ?? 0}
           skipped={progress?.skipped ?? 0}
+          skipNaming={progress?.skipNaming}
+          skipLookalikes={progress?.skipLookalikes}
           stopping={stopping}
           onStop={() => {
             void stopScan()

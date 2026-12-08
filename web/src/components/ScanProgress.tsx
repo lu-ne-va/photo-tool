@@ -22,8 +22,16 @@ type ScanProgressProps = {
   stageDone: number
   stageTotal: number
   skipped: number
+  skipNaming?: boolean
+  skipLookalikes?: boolean
   stopping: boolean
   onStop: () => void
+}
+
+function stageSkipped(id: StageId, skipNaming: boolean, skipLookalikes: boolean): boolean {
+  if (skipNaming && id === "naming") return true
+  if (skipLookalikes && (id === "embedding" || id === "matching")) return true
+  return false
 }
 
 export function ScanProgress({
@@ -33,6 +41,8 @@ export function ScanProgress({
   stageDone,
   stageTotal,
   skipped,
+  skipNaming = false,
+  skipLookalikes = false,
   stopping,
   onStop,
 }: ScanProgressProps) {
@@ -53,6 +63,13 @@ export function ScanProgress({
       <Progress value={value} aria-label="Scan stage" />
       <ol className="m-0 flex list-none flex-col gap-1 p-0 text-sm">
         {stages.map(([id, label], index) => {
+          if (stageSkipped(id, skipNaming, skipLookalikes)) {
+            return (
+              <li key={id} className="text-red-600">
+                {label} (skipped)
+              </li>
+            )
+          }
           const state =
             finished || index < currentIndex ? "done" : index === currentIndex ? "current" : "waiting"
           return (
