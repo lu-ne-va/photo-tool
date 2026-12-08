@@ -149,13 +149,12 @@ fn folder_named<'a>(folders: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("folder {name} missing from {folders}"))
 }
 
+fn post_scan_body(addr: SocketAddr, body: Value) -> (u16, Vec<u8>) {
+    exchange(addr, "POST", "/api/scans", Some(&body.to_string()))
+}
+
 fn post_scan(addr: SocketAddr, root: &str) -> i64 {
-    let (status, bytes) = exchange(
-        addr,
-        "POST",
-        "/api/scans",
-        Some(&json!({ "root": root }).to_string()),
-    );
+    let (status, bytes) = post_scan_body(addr, json!({ "root": root }));
     assert!(
         (200..300).contains(&status),
         "POST /api/scans -> {status} {}",
@@ -456,4 +455,85 @@ fn failed_rescan_returns_an_error_instead_of_the_previous_review() {
     let scans = list["scans"].as_array().unwrap();
     assert_eq!(scans.len(), 1);
     assert_eq!(scans[0]["id"], json!(first_scan_id));
+}
+
+#[test]
+fn create_scan_rejects_waive_below_join() {
+    let server = TestServer::start();
+    let addr = server.addr;
+    let root = server.root.to_str().unwrap();
+    let (status, bytes) = post_scan_body(
+        addr,
+        json!({
+            "root": root,
+            "structureJoin": 75,
+            "structureColorWaive": 70,
+        }),
+    );
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&bytes));
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(body["message"].as_str().unwrap().contains("structure_color_waive"));
+}
+
+#[test]
+fn create_scan_with_lookalikes_off_progress_reports_skip_lookalikes() {
+    let server = TestServer::start();
+    let addr = server.addr;
+    let root = server.root.to_str().unwrap();
+    let (status, bytes) = post_scan_body(
+        addr,
+        json!({ "root": root, "matchLookalikes": false }),
+    );
+    assert!(
+        (200..300).contains(&status),
+        "POST /api/scans -> {status} {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let run_id = body["runId"].as_i64().unwrap();
+
+    let start = Instant::now();
+    let mut saw_skip_lookalikes = false;
+    loop {
+        if start.elapsed() > Duration::from_secs(60) {
+            panic!("timed out waiting for run {run_id}");
+        }
+        let progress = get_json(addr, &format!("/api/runs/{run_id}"));
+        if progress["skipLookalikes"] == json!(true) {
+            saw_skip_lookalikes = true;
+        }
+        if progress["finished"] == json!(true) {
+            assert!(
+                saw_skip_lookalikes,
+                "expected skipLookalikes true in progress snapshots: last={progress}"
+            );
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn scans_list_includes_match_options_from_completed_run() {
+    let server = TestServer::start();
+    let addr = server.addr;
+    let root = server.root.to_str().unwrap();
+    let (status, bytes) = post_scan_body(
+        addr,
+        json!({ "root": root, "matchNames": false }),
+    );
+    assert!(
+        (200..300).contains(&status),
+        "POST /api/scans -> {status} {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let run_id = body["runId"].as_i64().unwrap();
+    wait_for_finished_run(addr, run_id);
+
+    let list = get_json(addr, "/api/scans");
+    let scans = list["scans"].as_array().unwrap();
+    assert_eq!(scans.len(), 1);
+    assert_eq!(scans[0]["matchNames"], json!(false));
+    assert_eq!(scans[0]["matchLookalikes"], json!(true));
 }

@@ -16,10 +16,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use photo_core::{
     app_support_dir, ensure_thumbnail, folder_tree, group_detail, groups_for_folder, list_saved_scans,
-    move_to_trash, open_store, rename_member, run_scan, FolderNode, FolderTag, MatchOptions, MemberKind,
-    MemberView,
-    Progress, ScanSummary,
-    RenameError, ScanError, Store, StoreError, WalkError,
+    move_to_trash, open_store, rename_member, run_scan, FolderNode, FolderTag, LookalikeThresholds,
+    MatchOptions, MemberKind, MemberView, Progress, ScanSummary, RenameError, ScanError, Store,
+    StoreError, WalkError,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
@@ -42,6 +41,7 @@ struct ScanRun {
     stopped: AtomicBool,
     error: Mutex<Option<String>>,
     scan_id: Mutex<Option<i64>>,
+    options: MatchOptions,
 }
 
 struct ApiError {
@@ -79,8 +79,49 @@ impl IntoResponse for ApiError {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ScanMatchOptionsBody {
+    match_names: bool,
+    match_lookalikes: bool,
+    structure_join: u8,
+    color_soft: u8,
+    structure_color_waive: u8,
+}
+
+impl Default for ScanMatchOptionsBody {
+    fn default() -> Self {
+        let options = MatchOptions::default();
+        let t = options.lookalike;
+        Self {
+            match_names: options.match_names,
+            match_lookalikes: options.match_lookalikes,
+            structure_join: t.structure_join,
+            color_soft: t.color_soft,
+            structure_color_waive: t.structure_color_waive,
+        }
+    }
+}
+
+impl From<ScanMatchOptionsBody> for MatchOptions {
+    fn from(body: ScanMatchOptionsBody) -> Self {
+        Self {
+            match_names: body.match_names,
+            match_lookalikes: body.match_lookalikes,
+            lookalike: LookalikeThresholds {
+                structure_join: body.structure_join,
+                color_soft: body.color_soft,
+                structure_color_waive: body.structure_color_waive,
+            },
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ScanRequest {
     root: String,
+    #[serde(flatten, default)]
+    match_options: ScanMatchOptionsBody,
 }
 
 #[derive(Deserialize)]
@@ -281,6 +322,11 @@ fn scan_summary_json(summary: ScanSummary) -> Value {
         "folderName": summary.folder_name,
         "finishedAtMs": summary.finished_at_ms,
         "root": summary.root.to_string_lossy(),
+        "matchNames": summary.match_names,
+        "matchLookalikes": summary.match_lookalikes,
+        "structureJoin": summary.structure_join,
+        "colorSoft": summary.color_soft,
+        "structureColorWaive": summary.structure_color_waive,
     })
 }
 
@@ -288,6 +334,10 @@ async fn create_scan(
     State(app): State<App>,
     Json(body): Json<ScanRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let options: MatchOptions = body.match_options.into();
+    options
+        .validate()
+        .map_err(ApiError::bad_request)?;
     let requested = PathBuf::from(&body.root);
     let canonical = fs::canonicalize(&requested)
         .map_err(|err| ApiError::bad_request(format!("{}: {err}", requested.display())))?;
@@ -307,6 +357,7 @@ async fn create_scan(
         stopped: AtomicBool::new(false),
         error: Mutex::new(None),
         scan_id: Mutex::new(None),
+        options,
     });
     app.runs
         .lock()
@@ -332,8 +383,9 @@ fn run_scan_thread(database: PathBuf, root: PathBuf, run: Arc<ScanRun>) {
             return;
         }
     };
+    let options = run.options.clone();
     let progress = Arc::clone(&run);
-    let outcome = run_scan(&store, &root, &MatchOptions::default(), &run.stop, move |update| {
+    let outcome = run_scan(&store, &root, &options, &run.stop, move |update| {
         *progress.progress.lock().expect("progress lock") = update;
     });
     match outcome {
@@ -745,6 +797,8 @@ fn progress_json(
         "stage": progress.stage.as_str(),
         "stageDone": progress.stage_done,
         "stageTotal": progress.stage_total,
+        "skipNaming": progress.skip_naming,
+        "skipLookalikes": progress.skip_lookalikes,
         "stopped": stopped,
         "finished": finished,
     });
