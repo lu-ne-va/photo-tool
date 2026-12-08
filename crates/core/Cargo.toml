@@ -5,3 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+blake3 = "1.8.9"
+
+[dev-dependencies]
+blake3 = "1.8.9"
