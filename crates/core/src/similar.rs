@@ -1,3 +1,9 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use image::DynamicImage;
 
 pub const STRUCTURE_JOIN: u8 = 75;
@@ -47,4 +53,286 @@ pub fn color_percent(left: &ColorSignature, right: &ColorSignature) -> u8 {
             (u64::from(*left_count) * right_total).min(u64::from(*right_count) * left_total);
     }
     ((intersection * 100) / (left_total * right_total)) as u8
+}
+
+const INPUT_SIZE: u32 = 224;
+const MODEL_FILE: &str = "mobilenet_v2.onnx";
+/// ImageNet mean/std expected by ONNX model zoo MobileNetV2 (opset 12).
+const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+
+/// L2-normalized CNN embedding.
+#[derive(Clone, Debug)]
+pub struct Embedding(pub Vec<f32>);
+
+#[derive(Clone, Debug)]
+pub struct PhotoFeatures {
+    pub embedding: Embedding,
+    pub color: ColorSignature,
+    pub width: u32,
+    pub height: u32,
+    /// Source path. Orientation and crop search re-decode this file.
+    pub path: PathBuf,
+}
+
+#[derive(Debug)]
+pub enum SimilarError {
+    Io { path: PathBuf, message: String },
+    Model(String),
+}
+
+pub fn decode_photo(path: &Path) -> Result<DynamicImage, SimilarError> {
+    match image::open(path) {
+        Ok(img) => Ok(img),
+        Err(err) => decode_with_sips(path, &err.to_string()),
+    }
+}
+
+pub fn embed_image(img: &DynamicImage) -> Result<Embedding, SimilarError> {
+    let embedder = embedder()?;
+    let pixels = preprocess(img);
+    let input = ort::value::Tensor::from_array((
+        [1usize, 3, INPUT_SIZE as usize, INPUT_SIZE as usize],
+        pixels,
+    ))
+    .map_err(|err| SimilarError::Model(err.to_string()))?;
+    let mut session = embedder
+        .session
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let outputs = session
+        .run(ort::inputs!["input" => input])
+        .map_err(|err| SimilarError::Model(err.to_string()))?;
+    let (_shape, data) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|err| SimilarError::Model(err.to_string()))?;
+    Ok(l2_normalize(data.to_vec()))
+}
+
+pub fn structure_percent(left: &Embedding, right: &Embedding) -> u8 {
+    let n = left.0.len().min(right.0.len());
+    if n == 0 {
+        return 0;
+    }
+    let mut dot = 0.0f32;
+    let mut left_sq = 0.0f32;
+    let mut right_sq = 0.0f32;
+    for index in 0..n {
+        let l = left.0[index];
+        let r = right.0[index];
+        dot += l * r;
+        left_sq += l * l;
+        right_sq += r * r;
+    }
+    let denom = left_sq.sqrt() * right_sq.sqrt();
+    let cosine = if denom > f32::EPSILON {
+        dot / denom
+    } else {
+        0.0
+    };
+    (cosine.clamp(0.0, 1.0) * 100.0) as u8
+}
+
+pub fn photo_features(path: &Path) -> Result<PhotoFeatures, SimilarError> {
+    let img = decode_photo(path)?;
+    let embedding = embed_image(&img)?;
+    let color = color_signature(&img);
+    Ok(PhotoFeatures {
+        embedding,
+        color,
+        width: img.width(),
+        height: img.height(),
+        path: path.to_path_buf(),
+    })
+}
+
+/// Best structure percent of the candidate against the reference.
+///
+/// Tries the stored embedding plus 90/180/270 and a horizontal flip of the
+/// candidate. When the candidate has fewer than 70% of the reference's
+/// pixels, also embeds the reference center-half and four quadrants.
+pub fn lookalike_score(candidate: &PhotoFeatures, reference: &PhotoFeatures) -> u8 {
+    let mut best = structure_percent(&candidate.embedding, &reference.embedding);
+    let mut oriented = Vec::new();
+    if let Ok(image) = decode_photo(&candidate.path) {
+        for variant in [
+            image.rotate90(),
+            image.rotate180(),
+            image.rotate270(),
+            image.fliph(),
+        ] {
+            if let Ok(embedding) = embed_image(&variant) {
+                best = best.max(structure_percent(&embedding, &reference.embedding));
+                oriented.push(embedding);
+            }
+        }
+    }
+
+    let candidate_pixels = u64::from(candidate.width) * u64::from(candidate.height);
+    let reference_pixels = u64::from(reference.width) * u64::from(reference.height);
+    if reference_pixels == 0 || candidate_pixels * 100 >= reference_pixels * 70 {
+        return best;
+    }
+    let Ok(reference_image) = decode_photo(&reference.path) else {
+        return best;
+    };
+    for crop in reference_crops(&reference_image) {
+        let Ok(embedding) = embed_image(&crop) else {
+            continue;
+        };
+        best = best.max(structure_percent(&candidate.embedding, &embedding));
+        for variant in &oriented {
+            best = best.max(structure_percent(variant, &embedding));
+        }
+    }
+    best
+}
+
+struct Embedder {
+    session: Mutex<ort::session::Session>,
+}
+
+fn embedder() -> Result<&'static Embedder, SimilarError> {
+    static EMBEDDER: OnceLock<Result<Embedder, String>> = OnceLock::new();
+    EMBEDDER
+        .get_or_init(init_embedder)
+        .as_ref()
+        .map_err(|message| SimilarError::Model(message.clone()))
+}
+
+fn init_embedder() -> Result<Embedder, String> {
+    let env = ort::init().build().map_err(|err| err.to_string())?;
+    let session = ort::session::Session::builder(&env)
+        .map_err(|err| err.to_string())?
+        .with_intra_threads(2)
+        .map_err(|err| err.to_string())?
+        .commit_from_file(model_path())
+        .map_err(|err| err.to_string())?;
+    Ok(Embedder {
+        session: Mutex::new(session),
+    })
+}
+
+/// Dev and tests use `CARGO_MANIFEST_DIR/../../assets/models`; the app uses the file beside the executable, then Application Support.
+fn model_path() -> PathBuf {
+    let from_manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/models")
+        .join(MODEL_FILE);
+    if from_manifest.is_file() {
+        return from_manifest;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join(MODEL_FILE);
+            if beside.is_file() {
+                return beside;
+            }
+        }
+    }
+    crate::app_support_dir().join("models").join(MODEL_FILE)
+}
+
+fn preprocess(img: &DynamicImage) -> Vec<f32> {
+    let resized = img.resize_exact(
+        INPUT_SIZE,
+        INPUT_SIZE,
+        image::imageops::FilterType::Triangle,
+    );
+    let rgb = resized.to_rgb8();
+    let plane = (INPUT_SIZE * INPUT_SIZE) as usize;
+    let mut data = vec![0.0f32; 3 * plane];
+    for y in 0..INPUT_SIZE {
+        for x in 0..INPUT_SIZE {
+            let pixel = rgb.get_pixel(x, y);
+            let offset = y as usize * INPUT_SIZE as usize + x as usize;
+            for channel in 0..3 {
+                let unit = f32::from(pixel[channel]) / 255.0;
+                data[channel * plane + offset] =
+                    (unit - IMAGENET_MEAN[channel]) / IMAGENET_STD[channel];
+            }
+        }
+    }
+    data
+}
+
+fn l2_normalize(mut values: Vec<f32>) -> Embedding {
+    let norm = values.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if norm > f32::EPSILON {
+        for value in &mut values {
+            *value /= norm;
+        }
+    }
+    Embedding(values)
+}
+
+fn reference_crops(img: &DynamicImage) -> Vec<DynamicImage> {
+    let width = img.width();
+    let height = img.height();
+    if width < 2 || height < 2 {
+        return Vec::new();
+    }
+    let half_w = width / 2;
+    let half_h = height / 2;
+    let mut crops = vec![img.crop_imm((width - half_w) / 2, (height - half_h) / 2, half_w, half_h)];
+    let quadrants = [
+        (0, 0, half_w, half_h),
+        (half_w, 0, width - half_w, half_h),
+        (0, half_h, half_w, height - half_h),
+        (half_w, half_h, width - half_w, height - half_h),
+    ];
+    for (x, y, crop_w, crop_h) in quadrants {
+        if crop_w > 0 && crop_h > 0 {
+            crops.push(img.crop_imm(x, y, crop_w, crop_h));
+        }
+    }
+    crops
+}
+
+fn decode_with_sips(path: &Path, image_error: &str) -> Result<DynamicImage, SimilarError> {
+    let out = temp_jpeg_path();
+    let converted = Command::new("sips")
+        .args(["-s", "format", "jpeg"])
+        .arg(path)
+        .arg("--out")
+        .arg(&out)
+        .output();
+    let decoded = match converted {
+        Ok(output) if output.status.success() => match image::open(&out) {
+            Ok(img) => Ok(img),
+            Err(err) => Err(io_error(path, err.to_string())),
+        },
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            let message = if detail.is_empty() {
+                image_error.to_string()
+            } else {
+                detail.to_string()
+            };
+            Err(io_error(path, message))
+        }
+        Err(err) => Err(io_error(path, format!("{image_error}; {err}"))),
+    };
+    let _ = std::fs::remove_file(&out);
+    decoded
+}
+
+fn temp_jpeg_path() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "photo-tool-similar-sips-{nanos}-{id}-{}.jpg",
+        std::process::id()
+    ))
+}
+
+fn io_error(path: &Path, message: String) -> SimilarError {
+    SimilarError::Io {
+        path: path.to_path_buf(),
+        message,
+    }
 }
