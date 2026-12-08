@@ -24,6 +24,8 @@ export type Member = {
   contentCreated: string | null
   fileCreated?: string | null
   fileModified?: string | null
+  thumbUrl?: string
+  previewUrl?: string
 }
 
 export type GroupDetailData = {
@@ -94,7 +96,7 @@ export function GroupDetail({
                 onClick={() => chooseMember(member.id)}
               >
                 <img
-                  src={`/api/members/${member.id}/thumb`}
+                  src={member.thumbUrl ?? `/api/members/${member.id}/thumb`}
                   alt=""
                   className="size-full object-cover transition duration-150 group-hover/thumb:scale-105"
                 />

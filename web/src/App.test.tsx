@@ -23,6 +23,34 @@ const folders = [
   { id: 2, parentId: null, name: "backup", directDuplicateFiles: 1, directFileCount: 1, tag: null },
 ]
 
+const folderOneFiles = [
+  { name: "a.jpg", relativePath: "january/a.jpg", contentCreated: "2020-01-01T00:00:00Z", memberId: 1, groupId: 3, groupCopyCount: 2 },
+  { name: "b.jpg", relativePath: "january/b.jpg", contentCreated: "2020-03-03T00:00:00Z", memberId: 2, groupId: 3, groupCopyCount: 2 },
+  { name: "c.jpg", relativePath: "january/c.jpg", contentCreated: null, memberId: null, groupId: null, groupCopyCount: null },
+]
+
+const otherFolderMemberId = 8
+
+const photoListFile = {
+  name: "photo.jpg",
+  relativePath: "january/one.jpg",
+  contentCreated: null,
+  memberId: 1,
+  groupId: 3,
+  groupCopyCount: 2,
+}
+
+function listedFile(name: string, groupId: number, relativePath = name) {
+  return {
+    name,
+    relativePath,
+    contentCreated: null,
+    memberId: groupId,
+    groupId,
+    groupCopyCount: 2,
+  }
+}
+
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
@@ -212,9 +240,9 @@ test("a stale groups response does not replace the groups for the later folder",
       if (url.endsWith("/api/scans") && init?.method === "POST") return json({ runId: 7 })
       if (url.endsWith("/api/runs/7")) return json(finishedProgress)
       if (url.endsWith("/api/scans/7/folders")) return json(folders)
-      if (url.endsWith("/api/folders/1/groups")) return januaryGroups
-      if (url.endsWith("/api/folders/2/groups")) {
-        return json([group(20, "backup.jpg")])
+      if (url.endsWith("/api/folders/1/files")) return januaryGroups
+      if (url.endsWith("/api/folders/2/files")) {
+        return json([listedFile("backup.jpg", 20, "backup/backup.jpg")])
       }
       return new Response("missing", { status: 404 })
     }),
@@ -228,7 +256,7 @@ test("a stale groups response does not replace the groups for the later folder",
   expect(await screen.findByText("backup.jpg")).toBeInTheDocument()
 
   await act(async () => {
-    releaseJanuary(json([group(10, "old.jpg")]))
+    releaseJanuary(json([listedFile("old.jpg", 10, "january/old.jpg")]))
     await januaryGroups
   })
   expect(screen.queryByText("old.jpg")).not.toBeInTheDocument()
@@ -245,8 +273,8 @@ test("a failed groups response clears the previous folder's groups", async () =>
       if (url.endsWith("/api/scans") && init?.method === "POST") return json({ runId: 7 })
       if (url.endsWith("/api/runs/7")) return json(finishedProgress)
       if (url.endsWith("/api/scans/7/folders")) return json(folders)
-      if (url.endsWith("/api/folders/1/groups")) return json([group(10, "old.jpg")])
-      if (url.endsWith("/api/folders/2/groups")) return new Response("no", { status: 500 })
+      if (url.endsWith("/api/folders/1/files")) return json([listedFile("old.jpg", 10, "january/old.jpg")])
+      if (url.endsWith("/api/folders/2/files")) return new Response("no", { status: 500 })
       return new Response("missing", { status: 404 })
     }),
   )
@@ -309,9 +337,7 @@ test("the url keeps the open scan, folder, group, and file", async () => {
         return json({ scans: [{ id: 9, folderName: "Saved", finishedAtMs: 0 }] })
       }
       if (url.endsWith("/api/scans/9/folders")) return json(folders)
-      if (url.endsWith("/api/folders/1/groups")) {
-        return json([{ groupId: 3, fileName: "photo.jpg", filesFromFolder: 1, copyCount: 2, thumbMemberId: 1 }])
-      }
+      if (url.endsWith("/api/folders/1/files")) return json([photoListFile])
       if (url.endsWith("/api/groups/3")) return json(openGroup)
       return new Response("missing", { status: 404 })
     }),
@@ -326,7 +352,7 @@ test("the url keeps the open scan, folder, group, and file", async () => {
   expect(screen.getByTestId("location").textContent).toBe("/scans/9?folder=1")
   await user.click(await screen.findByRole("option", { name: /photo\.jpg/ }))
   expect(screen.getByTestId("location").textContent).toBe("/scans/9?folder=1&group=3")
-  await user.click(screen.getByRole("button", { name: "Open january/one.jpg" }))
+  await user.click(await screen.findByRole("button", { name: "Open january/one.jpg" }))
   expect(screen.getByTestId("location").textContent).toBe("/scans/9?folder=1&group=3&file=1")
   expect(screen.getByRole("dialog")).toBeInTheDocument()
 })
@@ -340,9 +366,7 @@ test("a review url restores the folder, group, and open file", async () => {
         return json({ scans: [{ id: 9, folderName: "Saved", finishedAtMs: 0 }] })
       }
       if (url.endsWith("/api/scans/9/folders")) return json(folders)
-      if (url.endsWith("/api/folders/1/groups")) {
-        return json([{ groupId: 3, fileName: "photo.jpg", filesFromFolder: 1, copyCount: 2, thumbMemberId: 1 }])
-      }
+      if (url.endsWith("/api/folders/1/files")) return json([photoListFile])
       if (url.endsWith("/api/groups/3")) return json(openGroup)
       return new Response("missing", { status: 404 })
     }),
@@ -354,6 +378,241 @@ test("a review url restores the folder, group, and open file", async () => {
   const folderRegion = screen.getByRole("region", { name: "Folders", hidden: true })
   expect(within(folderRegion).getByRole("row", { name: /january/, hidden: true })).toHaveAttribute("aria-selected", "true")
   expect(screen.getByRole("option", { name: /photo\.jpg/, hidden: true })).toBeInTheDocument()
+})
+
+function reviewFetch(
+  handler: (url: string, init?: RequestInit) => Response | Promise<Response> | undefined,
+) {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith("/api/scans") && init?.method !== "POST") {
+      return json({ scans: [{ id: 9, folderName: "Saved", finishedAtMs: 0, root: "/saved" }] })
+    }
+    if (url.endsWith("/api/scans/9/folders")) return json(folders)
+    const extra = await handler(url, init)
+    if (extra) return extra
+    return new Response("missing", { status: 404 })
+  })
+}
+
+async function openJanuary(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole("button", { name: /Saved/ }))
+  await user.click(await screen.findByRole("row", { name: /january/ }))
+}
+
+test("a folder lists one group tile and one green file, then deletes only that folder's members", async () => {
+  const fetchMock = reviewFetch((url, init) => {
+    if (url.endsWith("/api/folders/1/files") || url.endsWith("/api/folders/2/files")) return json(folderOneFiles)
+    if (url.endsWith("/api/groups/3")) {
+      return json({
+        ...openGroup,
+        members: [
+          ...openGroup.members,
+          {
+            id: otherFolderMemberId,
+            relativePath: "backup/other.jpg",
+            size: 10,
+            percent: 100,
+            kind: "exact",
+            checked: true,
+            resolved: false,
+            bar: null,
+            contentCreated: null,
+          },
+        ],
+      })
+    }
+    if (init?.method === "POST" && url.endsWith("/api/groups/3/trash")) {
+      return json({ trashed: [1, 2], errors: [] })
+    }
+    return undefined
+  })
+  vi.stubGlobal("fetch", fetchMock)
+
+  const user = userEvent.setup()
+  const ui = (
+    <MemoryRouter initialEntries={["/"]}>
+      <LocationProbe />
+      <AppRoutes />
+    </MemoryRouter>
+  )
+  const view = mountApp(ui)
+  await openJanuary(user)
+
+  const groupTile = await screen.findByRole("option", { name: /a\.jpg/ })
+  expect(screen.getAllByRole("option", { name: /a\.jpg/ })).toHaveLength(1)
+  expect(groupTile).toBeInTheDocument()
+  const looseTile = screen.getByRole("option", { name: /c\.jpg/ })
+  expect(looseTile.className).toMatch(/bg-emerald-50/)
+
+  await user.click(looseTile)
+  expect(screen.getByTestId("location").textContent).toContain("path=january%2Fc.jpg")
+  expect(await screen.findByText("1 files")).toBeInTheDocument()
+  expect(screen.queryAllByText("Loading copies")).toHaveLength(0)
+  expect(screen.getByRole("button", { name: "Open january/c.jpg" }).querySelector("img")).toHaveAttribute(
+    "src",
+    "/api/folders/1/file/thumb?path=january%2Fc.jpg",
+  )
+  await user.click(screen.getByRole("button", { name: "Open january/c.jpg" }))
+  expect(screen.getByRole("dialog").querySelector("[data-current] img")).toHaveAttribute(
+    "src",
+    "/api/folders/1/file/preview?path=january%2Fc.jpg",
+  )
+  await user.click(screen.getByRole("button", { name: "Close" }))
+
+  expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("/trash"))).toBe(false)
+  await user.click(screen.getByRole("checkbox", { name: "Select a.jpg" }))
+  await user.click(screen.getByRole("button", { name: "Delete" }))
+  expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("/trash"))).toBe(false)
+  await user.click(screen.getByRole("button", { name: "Move to Trash" }))
+
+  const trashCall = fetchMock.mock.calls.find(
+    (call) => String(call[0]).endsWith("/api/groups/3/trash") && call[1]?.method === "POST",
+  )
+  expect(trashCall).toBeDefined()
+  const body = JSON.parse(trashCall![1]!.body as string) as { memberIds: number[] }
+  expect(body.memberIds).toContain(1)
+  expect(body.memberIds).not.toContain(otherFolderMemberId)
+  expect(body.memberIds).toEqual([1, 2])
+
+  expect(screen.getByRole("checkbox", { name: "Select a.jpg" })).toBeChecked()
+  view.rerender(ui)
+  expect(screen.getByRole("checkbox", { name: "Select a.jpg" })).toBeChecked()
+  await user.click(screen.getByRole("row", { name: /backup/ }))
+  expect(await screen.findByRole("checkbox", { name: "Select a.jpg" })).not.toBeChecked()
+})
+
+test("a checked loose file is trashed by its path", async () => {
+  const fetchMock = reviewFetch((url, init) => {
+    if (url.endsWith("/api/folders/1/files")) return json(folderOneFiles)
+    if (init?.method === "POST" && url.endsWith("/api/folders/1/trash")) {
+      return json({ trashed: ["january/c.jpg"], errors: [] })
+    }
+    return undefined
+  })
+  vi.stubGlobal("fetch", fetchMock)
+
+  const user = userEvent.setup()
+  renderAt()
+  await openJanuary(user)
+  await screen.findByRole("option", { name: /c\.jpg/ })
+  await user.click(screen.getByRole("checkbox", { name: "Select c.jpg" }))
+  await user.click(screen.getByRole("button", { name: "Delete" }))
+  await user.click(screen.getByRole("button", { name: "Move to Trash" }))
+
+  const trashCall = fetchMock.mock.calls.find(
+    (call) => String(call[0]).endsWith("/api/folders/1/trash") && call[1]?.method === "POST",
+  )
+  expect(trashCall).toBeDefined()
+  expect(JSON.parse(trashCall![1]!.body as string)).toEqual({ paths: ["january/c.jpg"] })
+})
+
+test("a failed file trash shows the error and leaves the file listed", async () => {
+  const fetchMock = reviewFetch((url, init) => {
+    if (url.endsWith("/api/folders/1/files")) return json(folderOneFiles)
+    if (init?.method === "POST" && url.endsWith("/api/folders/1/trash")) {
+      return json({ trashed: [], errors: [{ path: "january/c.jpg", message: "busy" }] })
+    }
+    return undefined
+  })
+  vi.stubGlobal("fetch", fetchMock)
+
+  const user = userEvent.setup()
+  renderAt()
+  await openJanuary(user)
+  await user.click(await screen.findByRole("checkbox", { name: "Select c.jpg" }))
+  await user.click(screen.getByRole("button", { name: "Delete" }))
+  await user.click(screen.getByRole("button", { name: "Move to Trash" }))
+  expect(await screen.findByRole("alert")).toHaveTextContent("busy")
+  expect(screen.getByRole("option", { name: /c\.jpg/ })).toBeInTheDocument()
+})
+
+test("Delete selected on an open loose file trashes that path", async () => {
+  const fetchMock = reviewFetch((url, init) => {
+    if (url.endsWith("/api/folders/1/files")) return json(folderOneFiles)
+    if (init?.method === "POST" && url.endsWith("/api/folders/1/trash")) {
+      return json({ trashed: ["january/c.jpg"], errors: [] })
+    }
+    return undefined
+  })
+  vi.stubGlobal("fetch", fetchMock)
+
+  const user = userEvent.setup()
+  renderAt()
+  await openJanuary(user)
+  await user.click(await screen.findByRole("option", { name: /c\.jpg/ }))
+  await screen.findByText("1 files")
+  await user.click(screen.getByRole("checkbox", { name: "january/c.jpg" }))
+  await user.click(screen.getByRole("button", { name: "Delete selected" }))
+  await user.click(screen.getByRole("button", { name: "Move to Trash" }))
+
+  const trashCall = fetchMock.mock.calls.find(
+    (call) => String(call[0]).endsWith("/api/folders/1/trash") && call[1]?.method === "POST",
+  )
+  expect(trashCall).toBeDefined()
+  expect(JSON.parse(trashCall![1]!.body as string)).toEqual({ paths: ["january/c.jpg"] })
+})
+
+test("the copies column shows Loading copies until the group request fails", async () => {
+  let rejectGroup: (reason?: unknown) => void = () => {}
+  const groupResponse = new Promise<Response>((_, reject) => {
+    rejectGroup = reject
+  })
+  vi.stubGlobal(
+    "fetch",
+    reviewFetch((url) => {
+      if (url.endsWith("/api/folders/1/files")) return json(folderOneFiles)
+      if (url.endsWith("/api/groups/3")) return groupResponse
+      return undefined
+    }),
+  )
+
+  const user = userEvent.setup()
+  renderAt()
+  await openJanuary(user)
+  await user.click(await screen.findByRole("option", { name: /a\.jpg/ }))
+  expect(screen.getAllByText("Loading copies").length).toBeGreaterThan(0)
+
+  await act(async () => {
+    rejectGroup(new Error("offline"))
+    await groupResponse.catch(() => {})
+  })
+  await waitFor(() => {
+    expect(screen.queryAllByText("Loading copies")).toHaveLength(0)
+  })
+  expect(screen.getByRole("alert")).toHaveTextContent("Could not load copies")
+})
+
+test("an older group response does not replace the open loose file", async () => {
+  let releaseGroup: (response: Response) => void = () => {}
+  const groupResponse = new Promise<Response>((resolve) => {
+    releaseGroup = resolve
+  })
+  vi.stubGlobal(
+    "fetch",
+    reviewFetch((url) => {
+      if (url.endsWith("/api/folders/1/files")) return json(folderOneFiles)
+      if (url.endsWith("/api/groups/3")) return groupResponse
+      return undefined
+    }),
+  )
+
+  const user = userEvent.setup()
+  renderAt()
+  await openJanuary(user)
+  await user.click(await screen.findByRole("option", { name: /a\.jpg/ }))
+  expect(screen.getAllByText("Loading copies").length).toBeGreaterThan(0)
+  await user.click(screen.getByRole("option", { name: /c\.jpg/ }))
+  expect(screen.getByTestId("location").textContent).toContain("path=january%2Fc.jpg")
+  expect(await screen.findByText("1 files")).toBeInTheDocument()
+
+  await act(async () => {
+    releaseGroup(json(openGroup))
+    await groupResponse
+  })
+  expect(screen.queryByText("backup/two.jpg")).not.toBeInTheDocument()
+  expect(screen.getByText("1 files")).toBeInTheDocument()
+  expect(screen.getByText("january/c.jpg")).toBeInTheDocument()
 })
 
 const progress = {
@@ -369,10 +628,6 @@ const progress = {
 }
 
 const finishedProgress = { ...progress, scanId: 7 }
-
-function group(groupId: number, fileName: string) {
-  return { groupId, fileName, filesFromFolder: 1, copyCount: 2, thumbMemberId: groupId }
-}
 
 function json(body: unknown) {
   return new Response(JSON.stringify(body), {
@@ -436,9 +691,7 @@ const fetchMock = Object.assign(
     if (url.endsWith("/api/scans/7/folders")) {
       return json([{ id: 1, parentId: null, name: "january", directDuplicateFiles: 1, directFileCount: 2, tag: null }])
     }
-    if (url.endsWith("/api/folders/1/groups")) {
-      return json([{ groupId: 3, fileName: "photo.jpg", filesFromFolder: 1, copyCount: 2, thumbMemberId: 1 }])
-    }
+    if (url.endsWith("/api/folders/1/files")) return json([photoListFile])
     if (url.endsWith("/api/groups/3")) return json(openGroup)
     if (url.endsWith("/checked")) return new Response(null, { status: 204 })
     return new Response("missing", { status: 404 })

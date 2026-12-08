@@ -150,7 +150,7 @@ export function MemberLightbox({ members, openMemberId, onOpenMemberId, onToggle
                   className={`group/thumb relative block size-16 cursor-pointer overflow-hidden rounded-md bg-muted outline-2 outline-offset-2 ${item.id === member.id ? "outline-foreground" : "outline-transparent"}`}
                   onClick={keepOpen(() => onOpenMemberId(item.id))}
                 >
-                  <img src={`/api/members/${item.id}/thumb`} alt="" className="size-full object-cover transition duration-150 group-hover/thumb:scale-105" />
+                  <img src={item.thumbUrl ?? `/api/members/${item.id}/thumb`} alt="" className="size-full object-cover transition duration-150 group-hover/thumb:scale-105" />
                   <span className="absolute inset-0 bg-black/0 transition duration-150 group-hover/thumb:bg-black/20" />
                   {isVideoPath(item.relativePath) && (
                     <span className="absolute inset-0 flex items-center justify-center">
@@ -224,8 +224,8 @@ function Slide({
       {isVideoPath(member.relativePath) ? (
         <video
           ref={videoRef}
-          src={`/api/members/${member.id}/preview`}
-          poster={`/api/members/${member.id}/thumb`}
+          src={member.previewUrl ?? `/api/members/${member.id}/preview`}
+          poster={member.thumbUrl ?? `/api/members/${member.id}/thumb`}
           controls
           playsInline
           className="pointer-events-auto absolute inset-y-0 inset-x-14 m-auto max-h-full max-w-full object-contain"
@@ -268,6 +268,8 @@ function keepOpen(action?: () => void) {
 
 function pictureUrl(member: Member) {
   if (!isPhotoPath(member.relativePath)) return null
-  const kind = showsGeneratedPreview(member.relativePath) ? "thumb" : "preview"
-  return `/api/members/${member.id}/${kind}`
+  if (showsGeneratedPreview(member.relativePath)) {
+    return member.thumbUrl ?? `/api/members/${member.id}/thumb`
+  }
+  return member.previewUrl ?? `/api/members/${member.id}/preview`
 }

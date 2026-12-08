@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ChevronLeft, Images } from "lucide-react"
 import { useDefaultLayout } from "react-resizable-panels"
 import { Outlet, useNavigate, useParams, useSearchParams } from "react-router"
-import { scanIdFromParam, searchId } from "./reviewLocation"
+import { scanIdFromParam, searchId, searchPath } from "./reviewLocation"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
@@ -10,7 +10,8 @@ import { Column } from "./components/Column"
 import { DeleteDialog } from "./components/DeleteDialog"
 import { FolderTree, type Folder } from "./components/FolderTree"
 import { GroupDetail, type GroupDetailData } from "./components/GroupDetail"
-import { GroupList, type GroupRow } from "./components/GroupList"
+import { GroupList } from "./components/GroupList"
+import { folderRows, type FileSort, type FolderFile, type FolderRow } from "./folderFiles"
 import { ScanList, type ScanListItem } from "./components/ScanList"
 import { ScanMatchOptions } from "./components/ScanMatchOptions"
 import { defaultScanMatchOptions, type ScanMatchOptionsValue } from "./scanMatchOptions"
@@ -22,16 +23,6 @@ const layoutStorage =
   typeof localStorage === "undefined"
     ? { getItem: () => null, setItem: () => {} }
     : localStorage
-
-type WireGroup = {
-  groupId: number
-  fileName: string
-  filesFromFolder: number
-  copyCount: number
-  thumbMemberId: number
-}
-
-type ListedGroup = GroupRow & { thumbMemberId: number }
 
 type ScanSnapshot = {
   filesSeen: number
@@ -53,6 +44,10 @@ type ScanSnapshot = {
 type TrashError = { memberId: number; message: string }
 
 type TrashResult = { trashed: number[]; errors: TrashError[] }
+
+type FolderTrashError = { path: string; message: string }
+
+type FolderTrashResult = { trashed: string[]; errors: FolderTrashError[] }
 
 export default function App() {
   const [root, setRoot] = useState("")
@@ -78,6 +73,7 @@ export default function App() {
   const folderId = searchId(searchParams, "folder")
   const groupId = searchId(searchParams, "group")
   const fileId = searchId(searchParams, "file")
+  const path = searchPath(searchParams)
   const showPanes = scanId !== null
   const [picking, setPicking] = useState(false)
   const [stopping, setStopping] = useState(false)
@@ -86,16 +82,23 @@ export default function App() {
   const [scans, setScans] = useState<ScanListItem[]>([])
   const [progress, setProgress] = useState<ScanSnapshot | null>(null)
   const [folders, setFolders] = useState<Folder[]>([])
-  const [groups, setGroups] = useState<ListedGroup[]>([])
+  const [files, setFiles] = useState<FolderFile[]>([])
+  const [sort, setSort] = useState<FileSort>("name-asc")
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set())
   const [detail, setDetail] = useState<GroupDetailData | null>(null)
+  const [copiesLoading, setCopiesLoading] = useState(false)
+  const [copiesError, setCopiesError] = useState<string | null>(null)
   const [dialogOpen, setDialogOpen] = useState(false)
+  const [deleteTarget, setDeleteTarget] = useState<"copies" | "rows">("copies")
   const [error, setError] = useState<string | null>(null)
   const [trashErrors, setTrashErrors] = useState<string[]>([])
   const alive = useRef(true)
   const runRef = useRef<number | null>(null)
-  const reviewRef = useRef({ scanId, folderId, groupId })
+  const reviewRef = useRef({ scanId, folderId, groupId, path })
   const stopRequested = useRef(false)
-  reviewRef.current = { scanId, folderId, groupId }
+  reviewRef.current = { scanId, folderId, groupId, path }
+  const rows = useMemo(() => folderRows(files, sort), [files, sort])
+  const selectedRowId = groupId !== null ? `group:${groupId}` : path !== null ? `file:${path}` : null
   const libraryLabel =
     scans.find((scan) => scan.id === scanId)?.folderName || (root ? libraryName(root) : "")
 
@@ -149,25 +152,25 @@ export default function App() {
 
   useEffect(() => {
     if (folderId === null) {
-      setGroups([])
+      setFiles([])
       return
     }
     let cancelled = false
     const requestedId = folderId
-    setGroups([])
+    setFiles([])
     void (async () => {
       try {
-        const response = await fetch(`/api/folders/${requestedId}/groups`)
+        const response = await fetch(`/api/folders/${requestedId}/files`)
         if (cancelled || !alive.current) return
         if (!response.ok) {
-          setGroups([])
+          setFiles([])
           return
         }
-        const wire = (await response.json()) as WireGroup[]
-        if (cancelled || !alive.current) return
-        setGroups(wire.map(toGroupRow))
+        const next = (await response.json()) as FolderFile[]
+        if (cancelled || !alive.current || reviewRef.current.folderId !== requestedId) return
+        setFiles(next)
       } catch {
-        if (!cancelled && alive.current) setGroups([])
+        if (!cancelled && alive.current) setFiles([])
       }
     })()
     return () => {
@@ -176,18 +179,18 @@ export default function App() {
   }, [folderId, scanId])
 
   useEffect(() => {
-    if (groupId === null) {
-      setDetail(null)
-      return
-    }
+    if (groupId === null) return
     let cancelled = false
     const requestedId = groupId
+    setCopiesLoading(true)
+    setCopiesError(null)
     setDetail(null)
     void (async () => {
       try {
         const response = await fetch(`/api/groups/${requestedId}`)
-        if (cancelled || !alive.current) return
+        if (cancelled || !alive.current || reviewRef.current.groupId !== requestedId) return
         if (response.status === 404) {
+          setCopiesLoading(false)
           setDetail(null)
           setSearchParams((prev) => {
             if (prev.get("group") !== String(requestedId)) return prev
@@ -198,18 +201,45 @@ export default function App() {
           }, { replace: true })
           return
         }
-        if (!response.ok) return
+        if (!response.ok) {
+          setCopiesLoading(false)
+          setDetail(null)
+          setCopiesError("Could not load copies")
+          return
+        }
         const next = (await response.json()) as GroupDetailData
-        if (cancelled || !alive.current) return
+        if (cancelled || !alive.current || reviewRef.current.groupId !== requestedId) return
+        if (next.groupId !== requestedId) {
+          setCopiesLoading(false)
+          setDetail(null)
+          setCopiesError("Could not load copies")
+          return
+        }
         setDetail(next)
+        startTransition(() => {
+          setCopiesLoading(false)
+        })
       } catch {
-        if (!cancelled && alive.current) setDetail(null)
+        if (cancelled || !alive.current || reviewRef.current.groupId !== requestedId) return
+        setCopiesLoading(false)
+        setDetail(null)
+        setCopiesError("Could not load copies")
       }
     })()
     return () => {
       cancelled = true
     }
   }, [groupId, scanId])
+
+  useEffect(() => {
+    if (groupId !== null || path === null || folderId === null || copiesLoading) return
+    const file = files.find((item) => item.relativePath === path && item.groupId === null)
+    if (!file) return
+    setDetail((current) => {
+      if (current?.groupId === 0 && current.members[0]?.relativePath === path) return current
+      return looseDetail(folderId, path, file.contentCreated)
+    })
+  }, [copiesLoading, files, folderId, groupId, path])
 
   useEffect(() => {
     if (!scanning || runId === null) return
@@ -283,7 +313,10 @@ export default function App() {
     setError(null)
     setTrashErrors([])
     setDetail(null)
-    setGroups([])
+    setFiles([])
+    setCheckedIds(new Set())
+    setCopiesLoading(false)
+    setCopiesError(null)
     stopRequested.current = false
     setStopping(false)
     setProgress({
@@ -353,15 +386,66 @@ export default function App() {
 
   function selectFolder(id: number) {
     setTrashErrors([])
+    setCheckedIds(new Set())
+    setCopiesLoading(false)
+    setCopiesError(null)
+    setDetail(null)
     setSearchParams({ folder: String(id) })
   }
 
-  function selectGroup(id: number) {
+  function selectGroup(id: number, openFileId: number | null = null) {
     setTrashErrors([])
+    setCopiesError(null)
+    setCopiesLoading(true)
+    setDetail(null)
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev)
       next.set("group", String(id))
-      next.delete("file")
+      next.delete("path")
+      if (openFileId === null) next.delete("file")
+      else next.set("file", String(openFileId))
+      return next
+    })
+  }
+
+  function selectLoose(relativePath: string, contentCreated: string | null, openFileId: number | null = null) {
+    if (folderId === null) return
+    const openFolderId = folderId
+    setTrashErrors([])
+    setCopiesError(null)
+    setCopiesLoading(true)
+    setDetail(null)
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev)
+      next.set("path", relativePath)
+      next.delete("group")
+      if (openFileId === null) next.delete("file")
+      else next.set("file", String(openFileId))
+      return next
+    })
+    requestAnimationFrame(() => {
+      if (!alive.current) return
+      if (reviewRef.current.folderId !== openFolderId || reviewRef.current.path !== relativePath) return
+      setDetail(looseDetail(openFolderId, relativePath, contentCreated))
+      setCopiesLoading(false)
+    })
+  }
+
+  function selectRow(row: FolderRow) {
+    if (row.kind === "group") selectGroup(row.groupId)
+    else selectLoose(row.relativePath, row.contentCreated)
+  }
+
+  function openRow(row: FolderRow) {
+    if (row.kind === "group") selectGroup(row.groupId, row.memberIds[0] ?? null)
+    else selectLoose(row.relativePath, row.contentCreated, 0)
+  }
+
+  function setRowChecked(id: string, checked: boolean) {
+    setCheckedIds((current) => {
+      const next = new Set(current)
+      if (checked) next.add(id)
+      else next.delete(id)
       return next
     })
   }
@@ -381,6 +465,40 @@ export default function App() {
     const foldersResponse = await fetch(`/api/scans/${id}/folders`)
     if (!foldersResponse.ok) return
     setFolders((await foldersResponse.json()) as Folder[])
+  }
+
+  async function loadFiles(openFolderId: number) {
+    const response = await fetch(`/api/folders/${openFolderId}/files`)
+    if (!alive.current || reviewRef.current.folderId !== openFolderId) return null
+    if (!response.ok) {
+      setFiles([])
+      return []
+    }
+    const next = (await response.json()) as FolderFile[]
+    if (!alive.current || reviewRef.current.folderId !== openFolderId) return null
+    setFiles(next)
+    return next
+  }
+
+  async function refreshGroupDetail(openGroupId: number) {
+    const again = await fetch(`/api/groups/${openGroupId}`)
+    if (!alive.current || reviewRef.current.groupId !== openGroupId) return
+    if (again.status === 404) {
+      setDetail(null)
+      setCopiesLoading(false)
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev)
+        next.delete("group")
+        next.delete("file")
+        return next
+      }, { replace: true })
+      return
+    }
+    if (!again.ok) return
+    const next = (await again.json()) as GroupDetailData
+    if (!alive.current || reviewRef.current.groupId !== openGroupId || next.groupId !== openGroupId) return
+    setDetail(next)
+    setCopiesLoading(false)
   }
 
   async function markResolved() {
@@ -414,12 +532,7 @@ export default function App() {
       },
     )
     const openFolderId = reviewRef.current.folderId
-    if (openFolderId !== null) {
-      const groupsResponse = await fetch(`/api/folders/${openFolderId}/groups`)
-      if (groupsResponse.ok && reviewRef.current.folderId === openFolderId) {
-        setGroups(((await groupsResponse.json()) as WireGroup[]).map(toGroupRow))
-      }
-    }
+    if (openFolderId !== null) await loadFiles(openFolderId)
   }
 
   async function toggleMember(memberId: number, checked: boolean) {
@@ -438,8 +551,64 @@ export default function App() {
     })
   }
 
-  async function confirmDelete() {
+  async function postFolderTrash(openFolderId: number, paths: string[]) {
+    try {
+      const response = await fetch(`/api/folders/${openFolderId}/trash`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paths }),
+      })
+      if (!alive.current || reviewRef.current.folderId !== openFolderId) return null
+      if (!response.ok) return ["Could not move files to the Trash"]
+      const result = (await response.json()) as FolderTrashResult
+      return result.errors.map((item) => item.message)
+    } catch {
+      if (!alive.current || reviewRef.current.folderId !== openFolderId) return null
+      return ["Could not move files to the Trash"]
+    }
+  }
+
+  async function finishFolderTrash(
+    openFolderId: number,
+    paths: string[],
+    openGroupId: number | null,
+    openPath: string | null,
+    earlierMessages: string[] = [],
+  ) {
+    const pathMessages = paths.length === 0 ? [] : await postFolderTrash(openFolderId, paths)
+    if (pathMessages === null || !alive.current || reviewRef.current.folderId !== openFolderId) return
+    const messages = [...earlierMessages, ...pathMessages]
+    setTrashErrors(messages)
+    setDialogOpen(false)
+    const nextFiles = await loadFiles(openFolderId)
+    if (nextFiles === null || !alive.current || reviewRef.current.folderId !== openFolderId) return
+    if (openGroupId !== null && reviewRef.current.groupId === openGroupId) {
+      await refreshGroupDetail(openGroupId)
+    } else if (openPath !== null && reviewRef.current.path === openPath) {
+      const file = nextFiles.find((item) => item.relativePath === openPath && item.groupId === null)
+      if (file) setDetail(looseDetail(openFolderId, openPath, file.contentCreated))
+      else {
+        setDetail(null)
+        setCopiesLoading(false)
+        setSearchParams((prev) => {
+          const next = new URLSearchParams(prev)
+          next.delete("path")
+          next.delete("file")
+          return next
+        }, { replace: true })
+      }
+    }
+    if (!alive.current || reviewRef.current.folderId !== openFolderId) return
+    await refreshActiveFolders()
+  }
+
+  async function confirmCopyDelete() {
     if (!detail || folderId === null) return
+    if (detail.groupId === 0) {
+      const paths = detail.members.filter((member) => member.checked).map((member) => member.relativePath)
+      await finishFolderTrash(folderId, paths, reviewRef.current.groupId, reviewRef.current.path)
+      return
+    }
     const openFolderId = folderId
     const openGroupId = detail.groupId
     const memberIds = detail.members.filter((member) => member.checked).map((member) => member.id)
@@ -452,33 +621,61 @@ export default function App() {
     const result = (await response.json()) as TrashResult
     setTrashErrors(result.errors.map((item) => item.message))
     setDialogOpen(false)
-    const again = await fetch(`/api/groups/${openGroupId}`)
-    if (alive.current && reviewRef.current.groupId === openGroupId) {
-      if (again.status === 404) {
-        setDetail(null)
-        setSearchParams((prev) => {
-          const next = new URLSearchParams(prev)
-          next.delete("group")
-          next.delete("file")
-          return next
-        }, { replace: true })
-      } else if (again.ok) {
-        setDetail((await again.json()) as GroupDetailData)
-      }
-    }
+    await refreshGroupDetail(openGroupId)
     if (!alive.current || reviewRef.current.folderId !== openFolderId) return
-    const groupsResponse = await fetch(`/api/folders/${openFolderId}/groups`)
+    await loadFiles(openFolderId)
     if (!alive.current || reviewRef.current.folderId !== openFolderId) return
-    if (!groupsResponse.ok) {
-      setGroups([])
-      return
-    }
-    setGroups(((await groupsResponse.json()) as WireGroup[]).map(toGroupRow))
     await refreshActiveFolders()
   }
 
-  const checked = detail?.members.filter((member) => member.checked) ?? []
-  const byteCount = checked.reduce((sum, member) => sum + member.size, 0)
+  async function confirmRowDelete() {
+    if (folderId === null) return
+    const openFolderId = folderId
+    const openGroupId = reviewRef.current.groupId
+    const openPath = reviewRef.current.path
+    const memberIdsByGroup = new Map<number, number[]>()
+    const paths: string[] = []
+    for (const row of rows) {
+      if (!checkedIds.has(row.id)) continue
+      if (row.kind === "group") memberIdsByGroup.set(row.groupId, row.memberIds)
+      else paths.push(row.relativePath)
+    }
+    const messages: string[] = []
+    for (const [rowGroupId, memberIds] of memberIdsByGroup) {
+      if (memberIds.length === 0) continue
+      try {
+        const response = await fetch(`/api/groups/${rowGroupId}/trash`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ memberIds }),
+        })
+        if (!alive.current || reviewRef.current.folderId !== openFolderId) return
+        if (!response.ok) {
+          messages.push("Could not move files to the Trash")
+          continue
+        }
+        const result = (await response.json()) as TrashResult
+        messages.push(...result.errors.map((item) => item.message))
+      } catch {
+        if (!alive.current || reviewRef.current.folderId !== openFolderId) return
+        messages.push("Could not move files to the Trash")
+      }
+    }
+    await finishFolderTrash(openFolderId, paths, openGroupId, openPath, messages)
+  }
+
+  function confirmDelete() {
+    if (deleteTarget === "rows") return confirmRowDelete()
+    return confirmCopyDelete()
+  }
+
+  const copyChecked = detail?.members.filter((member) => member.checked) ?? []
+  const rowFileCount = rows.reduce((sum, row) => {
+    if (!checkedIds.has(row.id)) return sum
+    return sum + (row.kind === "group" ? row.memberIds.length : 1)
+  }, 0)
+  const dialogFileCount = deleteTarget === "rows" ? rowFileCount : copyChecked.length
+  const dialogByteCount = deleteTarget === "rows" ? 0 : copyChecked.reduce((sum, member) => sum + member.size, 0)
 
   return (
     <main className="flex h-dvh max-w-full min-w-0 flex-col overflow-hidden bg-background">
@@ -551,13 +748,24 @@ export default function App() {
             <Column
               label="Groups"
               title="Groups"
-              meta={folderId === null ? "Pick a folder" : `${groups.length} groups`}
+              meta={folderId === null ? "Pick a folder" : `${files.length} files`}
             >
               <GroupList
-                groups={groups}
-                selectedId={groupId}
+                rows={rows}
+                folderId={folderId}
+                selectedId={selectedRowId}
+                sort={sort}
+                onSort={setSort}
+                checkedIds={checkedIds}
+                onChecked={setRowChecked}
+                onSelect={selectRow}
+                onOpenFile={openRow}
+                onDelete={() => {
+                  setDeleteTarget("rows")
+                  setDialogOpen(true)
+                }}
+                deleteDisabled={checkedIds.size === 0}
                 resolveDisabled={folderId === null}
-                onSelect={selectGroup}
                 onResolve={() => {
                   void markResolved()
                 }}
@@ -570,11 +778,19 @@ export default function App() {
               <header className="flex shrink-0 items-baseline justify-between gap-3 border-b px-3 py-2.5 sm:px-4">
                 <h2 className="shrink-0 text-sm font-medium tracking-tight">Copies</h2>
                 <p className="min-w-0 truncate text-xs text-muted-foreground">
-                  {detail ? `${detail.members.length} files` : "Pick a group"}
+                  {copiesLoading ? "Loading copies" : detail ? `${detail.members.length} files` : "Pick a group"}
                 </p>
               </header>
               <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-                {detail ? (
+                {copiesLoading ? (
+                  <div className="flex flex-1 items-center justify-center p-6 text-center">
+                    <p className="max-w-xs text-sm text-muted-foreground">Loading copies</p>
+                  </div>
+                ) : copiesError ? (
+                  <div className="flex flex-1 items-center justify-center p-6 text-center">
+                    <p role="alert" className="max-w-xs text-sm text-destructive">{copiesError}</p>
+                  </div>
+                ) : detail ? (
                   <GroupDetail
                     detail={detail}
                     openMemberId={fileId}
@@ -582,7 +798,10 @@ export default function App() {
                     onToggle={(memberId, checkedMember) => {
                       void toggleMember(memberId, checkedMember)
                     }}
-                    onDelete={() => setDialogOpen(true)}
+                    onDelete={() => {
+                      setDeleteTarget("copies")
+                      setDialogOpen(true)
+                    }}
                     onRename={(memberId, name) => renameMember(memberId, name)}
                   />
                 ) : (
@@ -659,8 +878,8 @@ export default function App() {
       )}
       <DeleteDialog
         open={dialogOpen}
-        fileCount={checked.length}
-        byteCount={byteCount}
+        fileCount={dialogFileCount}
+        byteCount={dialogByteCount}
         onConfirm={() => { void confirmDelete() }}
         onCancel={() => setDialogOpen(false)}
       />
@@ -691,13 +910,22 @@ function libraryName(path: string) {
   return index === -1 ? trimmed : trimmed.slice(index + 1)
 }
 
-function toGroupRow(group: WireGroup): ListedGroup {
+function looseDetail(folderId: number, relativePath: string, contentCreated: string | null): GroupDetailData {
   return {
-    id: group.groupId,
-    fileName: group.fileName,
-    filesFromFolder: group.filesFromFolder,
-    copyCount: group.copyCount,
-    thumbUrl: `/api/members/${group.thumbMemberId}/thumb`,
-    thumbMemberId: group.thumbMemberId,
+    groupId: 0,
+    previewMemberId: 0,
+    members: [{
+      id: 0,
+      relativePath,
+      size: 0,
+      percent: 0,
+      kind: "name",
+      checked: false,
+      resolved: false,
+      bar: null,
+      contentCreated,
+      thumbUrl: `/api/folders/${folderId}/file/thumb?path=${encodeURIComponent(relativePath)}`,
+      previewUrl: `/api/folders/${folderId}/file/preview?path=${encodeURIComponent(relativePath)}`,
+    }],
   }
 }
