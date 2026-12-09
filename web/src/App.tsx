@@ -219,7 +219,7 @@ export default function App() {
         }
         setDetail(next)
         startTransition(() => {
-          setCopiesLoading(false)
+          setCopiesLoading((loading) => (reviewRef.current.groupId === requestedId ? false : loading))
         })
       } catch {
         if (cancelled || !alive.current || reviewRef.current.groupId !== requestedId) return
@@ -409,9 +409,7 @@ export default function App() {
 
   function selectGroup(id: number, openFileId: number | null = null) {
     setTrashErrors([])
-    const currentGroupId = reviewRef.current.groupId
-    const currentDetail = detailRef.current
-    if (currentGroupId !== id || currentDetail?.groupId !== id) {
+    if (reviewRef.current.groupId !== id) {
       setCopiesError(null)
       setCopiesLoading(true)
       setDetail(null)
@@ -531,6 +529,7 @@ export default function App() {
   }
 
   async function renameMember(memberId: number, name: string) {
+    if (detailRef.current?.groupId === 0) return
     const response = await fetch(`/api/members/${memberId}/name`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -562,6 +561,7 @@ export default function App() {
         ),
       },
     )
+    if (detailRef.current?.groupId === 0) return
     await fetch(`/api/members/${memberId}/checked`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

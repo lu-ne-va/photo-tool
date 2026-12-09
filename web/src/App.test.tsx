@@ -651,6 +651,48 @@ test("opening the current group's thumbnail shows the viewer and keeps the copie
   expect(within(region).getByRole("list", { name: "Copies", hidden: true })).toHaveTextContent("january/one.jpg")
 })
 
+test("opening a group after a failed load does not stick the loader", async () => {
+  vi.stubGlobal(
+    "fetch",
+    reviewFetch((url) => {
+      if (url.endsWith("/api/folders/1/files")) return json(folderOneFiles)
+      if (url.endsWith("/api/groups/3")) return new Response("no", { status: 500 })
+      return undefined
+    }),
+  )
+
+  const user = userEvent.setup()
+  renderAt()
+  await openJanuary(user)
+  await user.click(await screen.findByRole("option", { name: /a\.jpg/ }))
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not load copies")
+
+  await user.click(screen.getByRole("button", { name: "Open a.jpg" }))
+
+  expect(screen.queryAllByText("Loading copies")).toHaveLength(0)
+  expect(screen.getByRole("alert")).toHaveTextContent("Could not load copies")
+})
+
+test("checking or renaming a loose copy does not post a member update", async () => {
+  const fetchMock = reviewFetch((url) => {
+    if (url.endsWith("/api/folders/1/files")) return json(folderOneFiles)
+    return undefined
+  })
+  vi.stubGlobal("fetch", fetchMock)
+
+  const user = userEvent.setup()
+  renderAt()
+  await openJanuary(user)
+  await user.click(await screen.findByRole("option", { name: /c\.jpg/ }))
+  await screen.findByText("1 files")
+  await user.click(screen.getByRole("checkbox", { name: "january/c.jpg" }))
+  await user.click(screen.getByRole("button", { name: "Change name" }))
+  await user.click(screen.getByRole("button", { name: "Rename" }))
+
+  const memberPost = fetchMock.mock.calls.find((call) => String(call[0]).includes("/api/members/0"))
+  expect(memberPost).toBeUndefined()
+})
+
 test("navigating back to the folder clears the copies and the loader", async () => {
   vi.stubGlobal(
     "fetch",
