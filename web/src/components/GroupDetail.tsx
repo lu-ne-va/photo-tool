@@ -10,6 +10,7 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { fileParts, nameDate, nameProblem } from "../fileName"
 import { formatContentCreated, memberFacts } from "../format"
 import { isPhotoPath, isVideoPath, showsGeneratedPreview } from "../photos"
+import { PreviewImage } from "@/components/PreviewImage"
 import { GeneratedTag, MemberLightbox } from "./MemberLightbox"
 
 export type Member = {
@@ -95,9 +96,8 @@ export function GroupDetail({
                 aria-label={`Open ${member.relativePath}`}
                 onClick={() => chooseMember(member.id)}
               >
-                <img
+                <PreviewImage
                   src={member.thumbUrl ?? `/api/members/${member.id}/thumb`}
-                  alt=""
                   className="size-full object-cover transition duration-150 group-hover/thumb:scale-105"
                 />
                 <span className="absolute inset-0 bg-black/0 transition duration-150 group-hover/thumb:bg-black/20" />

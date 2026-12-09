@@ -137,14 +137,14 @@ Tags:
 - **Clear** means this folder and every folder inside it contain only files that are in no duplicate group. The tool sets Clear on its own. The counter is 0.
 - **Resolved** means the user marked this folder done. The counter may still be above 0. That is the case for similar shots they intend to keep. Resolved replaces Clear on that folder. Subfolders keep their own tags.
 
-The middle part is the list of duplicate groups referenced by files that sit directly in the selected folder. Each row is one group, including when several files from that folder belong to the same group. The row shows one preview, the name of a file from the selected folder, how many files from that folder are in the group, and how many copies the group contains. Selecting the row opens that group. Mark resolved stays with the selected folder and sits with this list.
+The middle part lists every file that sits directly in the selected folder. Files from that folder that belong to the same duplicate group appear once, as one group row. The row shows one preview, the name of a file from the selected folder, how many files from that folder are in the group, and how many copies the group contains. A file that is in no group appears as its own row, with the same layout on a light green background. Selecting a group row opens that group. Selecting a unique file opens that one file on the right. Mark resolved stays with the selected folder and sits with this list.
 
-The right part is one group. It shows a large preview, then every copy: a checkbox, a preview, the path, the file size, and the match percent against the largest file. Rows stay ordered by that percent, highest first. They are not regrouped by folder.
+The right part is one group, or the single unique file that was selected. It shows a large preview, then every copy: a checkbox, a preview, the path, the file size, and the match percent against the largest file. Rows stay ordered by that percent, highest first. They are not regrouped by folder. A unique file has one row.
 
 A folder that contributes two or more files to the open group gets one color, drawn as a bar on those rows. The same bar means the same folder, wherever the percent sort places the rows. A folder that contributes one file gets no bar. Path text is not colored by folder. When the folder that contains a copy is Resolved, that path is green and carries a Resolved tag, and the bar is unchanged.
 
 ```
-Folders              Groups in january                 photo.jpg
+Folders              Files in january                  photo.jpg
 
 january         3    [photo] photo.jpg                 [ large preview ]
 february        0               2 in this folder · 4 copies
@@ -157,12 +157,14 @@ clips           0               1 in this folder · 2 copies        4.2 MB · 10
                                                        [ ] photo  2019/edits/photo-crop.jpg
                                                                   380 KB · 81%
 
-                       [ Mark resolved ]                [ Delete selected ]
+                       [ Delete ] [ Mark resolved ]      [ Delete selected ]
 ```
 
-`backup/photo.jpg` is green because `backup` is Resolved.
+`backup/photo.jpg` is green because `backup` is Resolved. A unique file in the selected folder is a light green row in the middle list, and checking it lets Delete move that file to the Trash.
 
-Clicking a preview on the right replaces the large preview with that copy and leaves the list in place. The Delete button shows the count of checked files and stays inactive when nothing is checked. It deletes checked copies from the open group. Mark resolved applies to the folder selected in the tree.
+Clicking a preview on the right replaces the large preview with that copy and leaves the list in place. The Delete button on the right shows the count of checked files and stays inactive when nothing is checked. It deletes checked copies from the open group, including copies that live in other folders.
+
+The middle list has its own Delete button, next to Mark resolved. It stays inactive until a row there is checked. It deletes only files that sit in the folder selected in the tree. A checked unique file is moved to the Trash. A checked group row moves only that folder's files from the group, and leaves copies in other folders alone. Mark resolved applies to the folder selected in the tree.
 
 ## What the builder decides
 

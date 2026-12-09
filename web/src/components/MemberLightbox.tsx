@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { ChevronLeft, ChevronRight, Play } from "lucide-react"
+import { PreviewImage } from "@/components/PreviewImage"
 import { IconButton } from "@/components/ui/icon-button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
@@ -150,7 +151,7 @@ export function MemberLightbox({ members, openMemberId, onOpenMemberId, onToggle
                   className={`group/thumb relative block size-16 cursor-pointer overflow-hidden rounded-md bg-muted outline-2 outline-offset-2 ${item.id === member.id ? "outline-foreground" : "outline-transparent"}`}
                   onClick={keepOpen(() => onOpenMemberId(item.id))}
                 >
-                  <img src={item.thumbUrl ?? `/api/members/${item.id}/thumb`} alt="" className="size-full object-cover transition duration-150 group-hover/thumb:scale-105" />
+                  <PreviewImage src={item.thumbUrl ?? `/api/members/${item.id}/thumb`} className="size-full object-cover transition duration-150 group-hover/thumb:scale-105" />
                   <span className="absolute inset-0 bg-black/0 transition duration-150 group-hover/thumb:bg-black/20" />
                   {isVideoPath(item.relativePath) && (
                     <span className="absolute inset-0 flex items-center justify-center">

@@ -4,6 +4,7 @@ import { ListBox, ListBoxItem, ListLayout, Virtualizer } from "react-aria-compon
 import { BadgeCheck, Play } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
+import { PreviewImage } from "@/components/PreviewImage"
 import { isPhotoPath, isVideoPath } from "../photos"
 import type { FileSort, FolderRow } from "../folderFiles"
 import { ColumnActions } from "./Column"
@@ -22,6 +23,7 @@ type GroupListProps = {
   onResolve: () => void
   resolveDisabled?: boolean
   folderId?: number | null
+  loading?: boolean
 }
 
 const sortOptions: { value: FileSort; label: string }[] = [
@@ -47,6 +49,7 @@ export function GroupList({
   onResolve,
   resolveDisabled = false,
   folderId = null,
+  loading = false,
 }: GroupListProps) {
   const selectedKeys = useMemo(
     () => (selectedId === null ? new Set<Key>() : new Set<Key>([selectedId])),
@@ -69,7 +72,11 @@ export function GroupList({
           ))}
         </select>
       </ColumnActions>
-      {rows.length === 0 ? (
+      {loading ? (
+        <div className="flex flex-1 items-center justify-center p-6 text-center" role="status">
+          <p className="text-sm text-muted-foreground">Loading files</p>
+        </div>
+      ) : rows.length === 0 ? (
         <p className="flex-1 px-4 py-8 text-sm text-muted-foreground">No duplicate groups.</p>
       ) : (
         <Virtualizer layout={ListLayout} layoutOptions={{ rowSize: 56, padding: 8 }}>
@@ -87,13 +94,13 @@ export function GroupList({
               const row = rows.find((item) => item.id === key)
               if (row) onSelect(row)
             }}
-            dependencies={[rows]}
+            dependencies={[rows, checkedIds]}
           >
             {(row) => (
               <ListBoxItem
                 id={row.id}
                 textValue={row.name}
-                className={`cursor-pointer scroll-m-2 px-2 outline-none${row.kind === "file" ? " bg-emerald-50" : ""}`}
+                className="cursor-pointer scroll-m-2 px-2 outline-none"
               >
                 {({ isSelected, isFocusVisible }) => (
                   <span
@@ -107,7 +114,9 @@ export function GroupList({
                       className="shrink-0"
                       onClick={blockRowPress}
                       onPointerDown={blockRowPress}
+                      onPointerDownCapture={blockRowPress}
                       onMouseDown={blockRowPress}
+                      onMouseDownCapture={blockRowPress}
                       onCheckedChange={(checked) => onChecked(row.id, checked === true)}
                     />
                     <RowThumb row={row} folderId={folderId} onOpenFile={onOpenFile} />
@@ -177,12 +186,8 @@ function RowThumb({
         onOpenFile(row)
       }}
     >
-      <img
+      <PreviewImage
         src={src}
-        alt=""
-        width={44}
-        height={44}
-        decoding="async"
         className="size-full bg-muted object-cover ring-1 ring-border transition duration-150 group-hover/thumb:scale-105"
       />
       <span className="absolute inset-0 bg-black/0 transition duration-150 group-hover/thumb:bg-black/20" />

@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, OptionalExtension};
@@ -290,17 +292,74 @@ pub fn list_folder_files(
 }
 
 pub fn fill_content_created(listed: Vec<ListedFolderFile>) -> Vec<FolderFile> {
+    let dates = content_created_many(&listed.iter().map(|file| file.path.clone()).collect::<Vec<_>>());
     listed
         .into_iter()
-        .map(|file| FolderFile {
+        .zip(dates)
+        .map(|(file, content_created)| FolderFile {
             name: file.name,
             relative_path: file.relative_path,
-            content_created: content_created(&file.path),
+            content_created,
             member_id: file.member_id,
             group_id: file.group_id,
             group_copy_count: file.group_copy_count,
         })
         .collect()
+}
+
+fn content_created_many(paths: &[PathBuf]) -> Vec<Option<String>> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    const CHUNK: usize = 48;
+    let chunks: Vec<(usize, &[PathBuf])> = paths.chunks(CHUNK).enumerate().collect();
+    let chunk_count = chunks.len();
+    let jobs = Mutex::new(chunks.into_iter());
+    let mut grouped = vec![Vec::new(); chunk_count];
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        let workers = chunk_count.clamp(1, 8);
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let jobs = &jobs;
+            scope.spawn(move || {
+                loop {
+                    let next = jobs.lock().expect("content date jobs").next();
+                    let Some((index, chunk)) = next else {
+                        break;
+                    };
+                    let _ = tx.send((index, dates_for_chunk(chunk)));
+                }
+            });
+        }
+        drop(tx);
+        while let Ok((index, dates)) = rx.recv() {
+            grouped[index] = dates;
+        }
+    });
+    grouped.into_iter().flatten().collect()
+}
+
+fn dates_for_chunk(paths: &[PathBuf]) -> Vec<Option<String>> {
+    let output = Command::new("mdls")
+        .arg("-name")
+        .arg("kMDItemContentCreationDate")
+        .args(paths)
+        .output();
+    let Ok(output) = output else {
+        return vec![None; paths.len()];
+    };
+    if !output.status.success() {
+        return vec![None; paths.len()];
+    }
+    let text = String::from_utf8(output.stdout).unwrap_or_default();
+    let mut dates = Vec::with_capacity(paths.len());
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let value = line.split_once('=').map(|(_, value)| value).unwrap_or(line);
+        dates.push(parse_mdls_date(value));
+    }
+    dates.resize(paths.len(), None);
+    dates
 }
 
 pub fn group_detail(store: &Store, group_id: i64) -> Result<GroupDetail, StoreError> {

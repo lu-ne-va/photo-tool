@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::DynamicImage;
 
@@ -551,8 +552,10 @@ fn is_photo(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_photo, is_video};
+    use super::{command_output, is_photo, is_video};
     use std::path::Path;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn raw_extension_is_eligible_to_be_scored() {
@@ -566,6 +569,16 @@ mod tests {
         assert!(is_video(Path::new("clip.MOV")));
         assert!(is_video(Path::new("clip.m4v")));
         assert!(!is_video(Path::new("photo.jpg")));
+    }
+
+    #[test]
+    fn a_thumbnail_command_stops_when_it_runs_too_long() {
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let started = Instant::now();
+        let result = command_output(&mut command, Duration::from_millis(200));
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
 
@@ -694,6 +707,10 @@ pub fn ensure_thumbnail(
     if dest.is_file() {
         return Ok(dest);
     }
+    let marker = failed_thumbnail(&dest);
+    if marker.is_file() {
+        return Err(decode_error(source, "no preview".to_string()));
+    }
     if !source.is_file() {
         return Err(ScanError::Io {
             path: source.to_path_buf(),
@@ -715,21 +732,75 @@ pub fn ensure_thumbnail(
         }
     }
     if is_video(source) {
-        write_video_poster(source, &dest)?;
-        return Ok(dest);
+        return finish_thumbnail(source, &dest, write_video_poster(source, &dest).map(|()| dest.clone()));
     }
     if write_thumbnail_with_sips(source, &dest).is_ok() {
         return Ok(dest);
     }
     if browser_shows_image(source) {
-        return Err(decode_error(source, "thumbnail failed".to_string()));
+        return finish_thumbnail(source, &dest, Err(decode_error(source, "thumbnail failed".to_string())));
     }
-    let image = generated_preview(decoded_image(source)?);
-    image.save(&dest).map_err(|err| ScanError::Io {
-        path: dest.clone(),
-        message: err.to_string(),
-    })?;
-    Ok(dest)
+    let saved = (|| {
+        let image = generated_preview(decoded_image(source)?);
+        image.save(&dest).map_err(|err| ScanError::Io {
+            path: dest.clone(),
+            message: err.to_string(),
+        })?;
+        Ok(dest.clone())
+    })();
+    finish_thumbnail(source, &dest, saved)
+}
+
+fn finish_thumbnail(
+    source: &Path,
+    dest: &Path,
+    result: Result<PathBuf, ScanError>,
+) -> Result<PathBuf, ScanError> {
+    if result.is_err() {
+        let _ = std::fs::write(failed_thumbnail(dest), b"");
+    }
+    result.map_err(|_| decode_error(source, "no preview".to_string()))
+}
+
+fn failed_thumbnail(dest: &Path) -> PathBuf {
+    dest.with_extension("failed")
+}
+
+const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn command_output(command: &mut Command, limit: Duration) -> std::io::Result<std::process::Output> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "thumbnail timed out",
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    if let Some(pipe) = stdout.as_mut() {
+        pipe.read_to_end(&mut out)?;
+    }
+    if let Some(pipe) = stderr.as_mut() {
+        pipe.read_to_end(&mut err)?;
+    }
+    Ok(std::process::Output {
+        status,
+        stdout: out,
+        stderr: err,
+    })
 }
 
 fn write_video_poster(source: &Path, dest: &Path) -> Result<(), ScanError> {
@@ -738,13 +809,14 @@ fn write_video_poster(source: &Path, dest: &Path) -> Result<(), ScanError> {
         path: temp.clone(),
         message: err.to_string(),
     })?;
-    let generated = Command::new("qlmanage")
+    let mut command = Command::new("qlmanage");
+    command
         .args(["-t", "-s"])
         .arg(GENERATED_WIDTH.to_string())
         .arg("-o")
         .arg(&temp)
-        .arg(source)
-        .output();
+        .arg(source);
+    let generated = command_output(&mut command, THUMBNAIL_TIMEOUT);
     let png = match generated {
         Ok(output) if output.status.success() => first_png(&temp),
         Ok(output) => {
@@ -786,12 +858,13 @@ fn first_png(dir: &Path) -> Option<PathBuf> {
 
 fn write_thumbnail_with_sips(source: &Path, dest: &Path) -> Result<(), ScanError> {
     let max = GENERATED_WIDTH.to_string();
-    let converted = Command::new("sips")
+    let mut command = Command::new("sips");
+    command
         .args(["-Z", &max, "-s", "format", "jpeg"])
         .arg(source)
         .arg("--out")
-        .arg(dest)
-        .output();
+        .arg(dest);
+    let converted = command_output(&mut command, THUMBNAIL_TIMEOUT);
     match converted {
         Ok(output) if output.status.success() && dest.is_file() => Ok(()),
         Ok(output) => {

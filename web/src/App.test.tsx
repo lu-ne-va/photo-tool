@@ -455,7 +455,7 @@ test("a folder lists one group tile and one green file, then deletes only that f
   expect(screen.getAllByRole("option", { name: /a\.jpg/ })).toHaveLength(1)
   expect(groupTile).toBeInTheDocument()
   const looseTile = screen.getByRole("option", { name: /c\.jpg/ })
-  expect(looseTile.className).toMatch(/bg-emerald-50/)
+  expect(looseTile.querySelector(".bg-emerald-50")).toBeTruthy()
 
   await user.click(looseTile)
   expect(screen.getByTestId("location").textContent).toContain("path=january%2Fc.jpg")

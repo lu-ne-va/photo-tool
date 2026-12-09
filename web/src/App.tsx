@@ -83,6 +83,7 @@ export default function App() {
   const [progress, setProgress] = useState<ScanSnapshot | null>(null)
   const [folders, setFolders] = useState<Folder[]>([])
   const [files, setFiles] = useState<FolderFile[]>([])
+  const [filesLoading, setFilesLoading] = useState(false)
   const [sort, setSort] = useState<FileSort>("name-asc")
   const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set())
   const [detail, setDetail] = useState<GroupDetailData | null>(null)
@@ -155,11 +156,13 @@ export default function App() {
   useEffect(() => {
     if (folderId === null) {
       setFiles([])
+      setFilesLoading(false)
       return
     }
     let cancelled = false
     const requestedId = folderId
     setFiles([])
+    setFilesLoading(true)
     void (async () => {
       try {
         const response = await fetch(`/api/folders/${requestedId}/files`)
@@ -173,6 +176,10 @@ export default function App() {
         setFiles(next)
       } catch {
         if (!cancelled && alive.current) setFiles([])
+      } finally {
+        if (!cancelled && alive.current && reviewRef.current.folderId === requestedId) {
+          setFilesLoading(false)
+        }
       }
     })()
     return () => {
@@ -799,7 +806,7 @@ export default function App() {
             <Column
               label="Groups"
               title="Groups"
-              meta={folderId === null ? "Pick a folder" : `${files.length} files`}
+              meta={folderId === null ? "Pick a folder" : filesLoading ? "Loading files" : `${files.length} files`}
             >
               <GroupList
                 rows={rows}
@@ -817,6 +824,7 @@ export default function App() {
                 }}
                 deleteDisabled={checkedIds.size === 0}
                 resolveDisabled={folderId === null}
+                loading={filesLoading}
                 onResolve={() => {
                   void markResolved()
                 }}

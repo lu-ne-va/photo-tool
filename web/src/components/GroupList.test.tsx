@@ -52,9 +52,29 @@ test("a loose file is green and its checkbox does not open it", async () => {
       onResolve={() => {}}
     />,
   )
-  expect(screen.getByRole("option", { name: /c\.jpg/ }).className).toMatch(/bg-emerald-50/)
+  expect(screen.getByRole("option", { name: /c\.jpg/ }).querySelector(".bg-emerald-50")).toBeTruthy()
   await user.click(screen.getByRole("checkbox", { name: "Select c.jpg" }))
   expect(onChecked).toHaveBeenCalledWith("file:trip/c.jpg", true)
   expect(onSelect).not.toHaveBeenCalled()
   expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled()
+})
+
+test("a checkbox stays checked after the selection updates", () => {
+  const row = { kind: "file" as const, id: "file:trip/c.jpg", name: "c.jpg", relativePath: "trip/c.jpg", contentCreated: null }
+  const props = {
+    rows: [row],
+    selectedId: null,
+    sort: "name-asc" as const,
+    onSort: () => {},
+    onChecked: () => {},
+    onSelect: () => {},
+    onOpenFile: () => {},
+    onDelete: () => {},
+    deleteDisabled: false,
+    onResolve: () => {},
+  }
+  const view = render(<GroupList {...props} checkedIds={new Set()} />)
+  expect(screen.getByRole("checkbox", { name: "Select c.jpg" })).not.toBeChecked()
+  view.rerender(<GroupList {...props} checkedIds={new Set(["file:trip/c.jpg"])} />)
+  expect(screen.getByRole("checkbox", { name: "Select c.jpg" })).toBeChecked()
 })
