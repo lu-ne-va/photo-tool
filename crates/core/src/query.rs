@@ -36,6 +36,16 @@ pub struct FolderFile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedFolderFile {
+    pub name: String,
+    pub relative_path: String,
+    pub path: PathBuf,
+    pub member_id: Option<i64>,
+    pub group_id: Option<i64>,
+    pub group_copy_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderGroupRef {
     pub group_id: i64,
     pub file_name: String,
@@ -194,6 +204,14 @@ pub fn groups_for_folder(store: &Store, folder_id: i64) -> Result<Vec<FolderGrou
 }
 
 pub fn files_for_folder(store: &Store, folder_id: i64) -> Result<Vec<FolderFile>, StoreError> {
+    let listed = list_folder_files(store, folder_id)?;
+    Ok(fill_content_created(listed))
+}
+
+pub fn list_folder_files(
+    store: &Store,
+    folder_id: i64,
+) -> Result<Vec<ListedFolderFile>, StoreError> {
     let (scan_id, rel_path) = folder_location(store, folder_id)?;
     let root = scan_root(store, scan_id)?;
     let dir = if rel_path.is_empty() {
@@ -258,10 +276,10 @@ pub fn files_for_folder(store: &Store, folder_id: i64) -> Result<Vec<FolderFile>
             .unwrap_or_default();
         let key = path.to_string_lossy().into_owned();
         let joined = membership.get(&key).copied();
-        files.push(FolderFile {
+        files.push(ListedFolderFile {
             name,
             relative_path,
-            content_created: content_created(&path),
+            path,
             member_id: joined.map(|(_, member_id, _)| member_id),
             group_id: joined.map(|(group_id, _, _)| group_id),
             group_copy_count: joined.map(|(_, _, count)| count),
@@ -269,6 +287,20 @@ pub fn files_for_folder(store: &Store, folder_id: i64) -> Result<Vec<FolderFile>
     }
     files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     Ok(files)
+}
+
+pub fn fill_content_created(listed: Vec<ListedFolderFile>) -> Vec<FolderFile> {
+    listed
+        .into_iter()
+        .map(|file| FolderFile {
+            name: file.name,
+            relative_path: file.relative_path,
+            content_created: content_created(&file.path),
+            member_id: file.member_id,
+            group_id: file.group_id,
+            group_copy_count: file.group_copy_count,
+        })
+        .collect()
 }
 
 pub fn group_detail(store: &Store, group_id: i64) -> Result<GroupDetail, StoreError> {

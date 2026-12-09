@@ -16,8 +16,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use photo_core::{
-    app_support_dir, ensure_thumbnail, files_for_folder, folder_tree, group_detail, groups_for_folder,
-    list_saved_scans,
+    app_support_dir, ensure_thumbnail, fill_content_created, folder_tree, group_detail,
+    groups_for_folder, list_folder_files, list_saved_scans,
     move_to_trash, open_store, rename_member, run_scan, FolderNode, FolderTag, LookalikeThresholds,
     MatchOptions, MemberKind, MemberView, Progress, ScanSummary, RenameError, ScanError, Store,
     StoreError, WalkError,
@@ -562,8 +562,11 @@ async fn folder_files(
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let store = Arc::clone(&app.store);
     let files = blocking(move || {
-        let guard = store.lock().expect("store lock");
-        files_for_folder(&guard, folder_id).map_err(map_store)
+        let listed = {
+            let guard = store.lock().expect("store lock");
+            list_folder_files(&guard, folder_id).map_err(map_store)?
+        };
+        Ok(fill_content_created(listed))
     })
     .await?;
     Ok(Json(
