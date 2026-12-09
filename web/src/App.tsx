@@ -457,6 +457,15 @@ export default function App() {
     })
   }
 
+  function forgetChecked(ids: string[]) {
+    if (ids.length === 0) return
+    setCheckedIds((current) => {
+      const next = new Set(current)
+      for (const id of ids) next.delete(id)
+      return next.size === current.size ? current : next
+    })
+  }
+
   function selectFile(id: number | null) {
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev)
@@ -560,7 +569,10 @@ export default function App() {
     })
   }
 
-  async function postFolderTrash(openFolderId: number, paths: string[]) {
+  async function postFolderTrash(
+    openFolderId: number,
+    paths: string[],
+  ): Promise<{ messages: string[]; trashed: string[] } | null> {
     try {
       const response = await fetch(`/api/folders/${openFolderId}/trash`, {
         method: "POST",
@@ -568,12 +580,12 @@ export default function App() {
         body: JSON.stringify({ paths }),
       })
       if (!alive.current || reviewRef.current.folderId !== openFolderId) return null
-      if (!response.ok) return ["Could not move files to the Trash"]
+      if (!response.ok) return { messages: ["Could not move files to the Trash"], trashed: [] }
       const result = (await response.json()) as FolderTrashResult
-      return result.errors.map((item) => item.message)
+      return { messages: result.errors.map((item) => item.message), trashed: result.trashed }
     } catch {
       if (!alive.current || reviewRef.current.folderId !== openFolderId) return null
-      return ["Could not move files to the Trash"]
+      return { messages: ["Could not move files to the Trash"], trashed: [] }
     }
   }
 
@@ -583,12 +595,20 @@ export default function App() {
     openGroupId: number | null,
     openPath: string | null,
     earlierMessages: string[] = [],
+    forgottenRowIds: string[] = [],
   ) {
-    const pathMessages = paths.length === 0 ? [] : await postFolderTrash(openFolderId, paths)
-    if (pathMessages === null || !alive.current || reviewRef.current.folderId !== openFolderId) return
-    const messages = [...earlierMessages, ...pathMessages]
+    const outcome =
+      paths.length === 0
+        ? { messages: [] as string[], trashed: [] as string[] }
+        : await postFolderTrash(openFolderId, paths)
+    if (outcome === null || !alive.current || reviewRef.current.folderId !== openFolderId) return
+    const messages = [...earlierMessages, ...outcome.messages]
     setTrashErrors(messages)
     setDialogOpen(false)
+    forgetChecked([
+      ...forgottenRowIds,
+      ...outcome.trashed.map((relativePath) => `file:${relativePath}`),
+    ])
     const nextFiles = await loadFiles(openFolderId)
     if (nextFiles === null || !alive.current || reviewRef.current.folderId !== openFolderId) return
     if (openGroupId !== null && reviewRef.current.groupId === openGroupId) {
@@ -650,9 +670,27 @@ export default function App() {
       else paths.push(row.relativePath)
     }
     const messages: string[] = []
+    const forgottenRowIds: string[] = []
     for (const [rowGroupId, memberIds] of memberIdsByGroup) {
       if (memberIds.length === 0) continue
       try {
+        let marked = true
+        for (const memberId of memberIds) {
+          const checkedResponse = await fetch(`/api/members/${memberId}/checked`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ checked: true }),
+          })
+          if (!alive.current || reviewRef.current.folderId !== openFolderId) return
+          if (!checkedResponse.ok) {
+            marked = false
+            break
+          }
+        }
+        if (!marked) {
+          messages.push("Could not move files to the Trash")
+          continue
+        }
         const response = await fetch(`/api/groups/${rowGroupId}/trash`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -665,12 +703,16 @@ export default function App() {
         }
         const result = (await response.json()) as TrashResult
         messages.push(...result.errors.map((item) => item.message))
+        const trashed = new Set(result.trashed)
+        if (result.errors.length === 0 && memberIds.every((id) => trashed.has(id))) {
+          forgottenRowIds.push(`group:${rowGroupId}`)
+        }
       } catch {
         if (!alive.current || reviewRef.current.folderId !== openFolderId) return
         messages.push("Could not move files to the Trash")
       }
     }
-    await finishFolderTrash(openFolderId, paths, openGroupId, openPath, messages)
+    await finishFolderTrash(openFolderId, paths, openGroupId, openPath, messages, forgottenRowIds)
   }
 
   function confirmDelete() {

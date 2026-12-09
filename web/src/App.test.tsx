@@ -431,6 +431,9 @@ test("a folder lists one group tile and one green file, then deletes only that f
         ],
       })
     }
+    if (init?.method === "POST" && /\/api\/members\/\d+\/checked$/.test(url)) {
+      return new Response(null, { status: 204 })
+    }
     if (init?.method === "POST" && url.endsWith("/api/groups/3/trash")) {
       return json({ trashed: [1, 2], errors: [] })
     }
@@ -475,18 +478,33 @@ test("a folder lists one group tile and one green file, then deletes only that f
   expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("/trash"))).toBe(false)
   await user.click(screen.getByRole("button", { name: "Move to Trash" }))
 
+  const checkedCalls = fetchMock.mock.calls.filter(
+    (call) => call[1]?.method === "POST" && /\/api\/members\/\d+\/checked$/.test(String(call[0])),
+  )
+  expect(
+    checkedCalls.map((call) => [String(call[0]), JSON.parse(String(call[1]?.body))]),
+  ).toEqual([
+    ["/api/members/1/checked", { checked: true }],
+    ["/api/members/2/checked", { checked: true }],
+  ])
+  expect(checkedCalls.some((call) => String(call[0]).includes(`/members/${otherFolderMemberId}/`))).toBe(false)
+
   const trashCall = fetchMock.mock.calls.find(
     (call) => String(call[0]).endsWith("/api/groups/3/trash") && call[1]?.method === "POST",
   )
   expect(trashCall).toBeDefined()
+  const trashIndex = fetchMock.mock.calls.indexOf(trashCall!)
+  expect(fetchMock.mock.calls.indexOf(checkedCalls[0]!)).toBeLessThan(trashIndex)
+  expect(fetchMock.mock.calls.indexOf(checkedCalls[1]!)).toBeLessThan(trashIndex)
   const body = JSON.parse(trashCall![1]!.body as string) as { memberIds: number[] }
   expect(body.memberIds).toContain(1)
   expect(body.memberIds).not.toContain(otherFolderMemberId)
   expect(body.memberIds).toEqual([1, 2])
 
-  expect(screen.getByRole("checkbox", { name: "Select a.jpg" })).toBeChecked()
+  expect(screen.getByRole("checkbox", { name: "Select a.jpg" })).not.toBeChecked()
+  expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled()
   view.rerender(ui)
-  expect(screen.getByRole("checkbox", { name: "Select a.jpg" })).toBeChecked()
+  expect(screen.getByRole("checkbox", { name: "Select a.jpg" })).not.toBeChecked()
   await user.click(screen.getByRole("row", { name: /backup/ }))
   expect(await screen.findByRole("checkbox", { name: "Select a.jpg" })).not.toBeChecked()
 })
@@ -514,6 +532,8 @@ test("a checked loose file is trashed by its path", async () => {
   )
   expect(trashCall).toBeDefined()
   expect(JSON.parse(trashCall![1]!.body as string)).toEqual({ paths: ["january/c.jpg"] })
+  expect(screen.getByRole("checkbox", { name: "Select c.jpg" })).not.toBeChecked()
+  expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled()
 })
 
 test("a failed file trash shows the error and leaves the file listed", async () => {
@@ -534,6 +554,8 @@ test("a failed file trash shows the error and leaves the file listed", async () 
   await user.click(screen.getByRole("button", { name: "Move to Trash" }))
   expect(await screen.findByRole("alert")).toHaveTextContent("busy")
   expect(screen.getByRole("option", { name: /c\.jpg/ })).toBeInTheDocument()
+  expect(screen.getByRole("checkbox", { name: "Select c.jpg" })).toBeChecked()
+  expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled()
 })
 
 test("Delete selected on an open loose file trashes that path", async () => {
