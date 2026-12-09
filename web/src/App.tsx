@@ -234,26 +234,22 @@ export default function App() {
   }, [groupId, scanId])
 
   useEffect(() => {
-    if (groupId !== null) return
-    if (path !== null) {
-      setCopiesLoading(false)
-      setCopiesError(null)
-      return
-    }
+    if (groupId !== null || path !== null) return
     setDetail(null)
     setCopiesLoading(false)
     setCopiesError(null)
   }, [groupId, path])
 
   useEffect(() => {
-    if (groupId !== null || path === null || folderId === null || copiesLoading) return
+    if (groupId !== null || path === null || folderId === null) return
     const file = files.find((item) => item.relativePath === path && item.groupId === null)
     if (!file) return
     setDetail((current) => {
       if (current?.groupId === 0 && current.members[0]?.relativePath === path) return current
       return looseDetail(folderId, path, file.contentCreated)
     })
-  }, [copiesLoading, files, folderId, groupId, path])
+    setCopiesLoading(false)
+  }, [files, folderId, groupId, path])
 
   useEffect(() => {
     if (!scanning || runId === null) return
@@ -424,9 +420,8 @@ export default function App() {
     })
   }
 
-  function selectLoose(relativePath: string, contentCreated: string | null, openFileId: number | null = null) {
+  function selectLoose(relativePath: string, _contentCreated: string | null, openFileId: number | null = null) {
     if (folderId === null) return
-    const openFolderId = folderId
     setTrashErrors([])
     setCopiesError(null)
     setCopiesLoading(true)
@@ -438,12 +433,6 @@ export default function App() {
       if (openFileId === null) next.delete("file")
       else next.set("file", String(openFileId))
       return next
-    })
-    requestAnimationFrame(() => {
-      if (!alive.current) return
-      if (reviewRef.current.folderId !== openFolderId || reviewRef.current.path !== relativePath) return
-      setDetail(looseDetail(openFolderId, relativePath, contentCreated))
-      setCopiesLoading(false)
     })
   }
 
