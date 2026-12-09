@@ -423,9 +423,11 @@ export default function App() {
   function selectLoose(relativePath: string, _contentCreated: string | null, openFileId: number | null = null) {
     if (folderId === null) return
     setTrashErrors([])
-    setCopiesError(null)
-    setCopiesLoading(true)
-    setDetail(null)
+    if (reviewRef.current.path !== relativePath) {
+      setCopiesError(null)
+      setCopiesLoading(true)
+      setDetail(null)
+    }
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev)
       next.set("path", relativePath)

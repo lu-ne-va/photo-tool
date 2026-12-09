@@ -693,6 +693,28 @@ test("checking or renaming a loose copy does not post a member update", async ()
   expect(memberPost).toBeUndefined()
 })
 
+test("opening the current loose file's thumbnail keeps the copy and opens the viewer", async () => {
+  vi.stubGlobal(
+    "fetch",
+    reviewFetch((url) => {
+      if (url.endsWith("/api/folders/1/files")) return json(folderOneFiles)
+      return undefined
+    }),
+  )
+
+  const user = userEvent.setup()
+  renderAt()
+  await openJanuary(user)
+  await user.click(await screen.findByRole("option", { name: /c\.jpg/ }))
+  expect(await screen.findByText("1 files")).toBeInTheDocument()
+
+  await user.click(screen.getByRole("button", { name: "Open c.jpg" }))
+
+  expect(screen.getByRole("dialog")).toBeInTheDocument()
+  expect(screen.queryAllByText("Loading copies")).toHaveLength(0)
+  expect(screen.getByText("1 files")).toBeInTheDocument()
+})
+
 test("navigating back to the folder clears the copies and the loader", async () => {
   vi.stubGlobal(
     "fetch",
